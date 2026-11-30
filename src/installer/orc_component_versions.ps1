@@ -1,5 +1,5 @@
 # Component versions - update these to lock specific releases
-Set-Variable -Name SilkAgentVersion -Value "v1.1.17" -Option AllScope -Scope Script
+Set-Variable -Name SilkAgentVersion -Value "v1.1.22" -Option AllScope -Scope Script
 Set-Variable -Name SvssVersion -Value "2.0.20" -Option AllScope -Scope Script
 
 # Installer URLs
