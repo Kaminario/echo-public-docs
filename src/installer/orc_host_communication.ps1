@@ -192,6 +192,10 @@ function isHostConnectivityValid {
         InfoMessage "Testing connectivity to $($HostInfo.host_addr) using $($HostInfo.host_auth) authentication..."
         $winrm = ResolveWinRMTransport -HostInfo $HostInfo
         InfoMessage "WinRM transport for $($HostInfo.host_addr): $($winrm.Transport) ($($winrm.Reason))"
+        # Authentication failed over HTTPS: do not log on again (failed logons lock accounts)
+        if ($winrm.AuthError) {
+            return $false
+        }
         $remoteParams = NewWinRMParams -HostInfo $HostInfo -Transport $winrm.Transport
         $result = Invoke-Command @remoteParams -ScriptBlock $scriptBlock -ErrorAction Stop
         $HostInfo.winrm_resolved = $winrm.Transport
@@ -327,6 +331,11 @@ function testHostsConnectivityInParallel {
 
             # auto: HTTPS first, HTTP fallback. The result is cached in host.winrm_resolved.
             $winrm = ResolveWinRMTransport -HostInfo $HostInfo
+            # Authentication failed over HTTPS: report it, do not log on again over either
+            # transport (each failed logon counts toward the account lockout threshold)
+            if ($winrm.AuthError) {
+                return @{ Success = $false; Error = "WinRM over https (5986): authentication failed: $($winrm.AuthError)"; WinRM = $winrm }
+            }
             $remoteParams = NewWinRMParams -HostInfo $HostInfo -Transport $winrm.Transport
             $result = Invoke-Command @remoteParams -ScriptBlock $scriptBlock -ErrorAction Stop
 
@@ -340,7 +349,10 @@ function testHostsConnectivityInParallel {
             return @{ Success = $true; Error = $null; WinRM = $winrm }
         } catch {
             $errorMsg = $_.Exception.Message
-            if ($winrm) { $errorMsg = "WinRM over $($winrm.Transport): $errorMsg" }
+            if ($winrm) {
+                $port = if ($winrm.Transport -eq 'https') { 5986 } else { 5985 }
+                $errorMsg = "WinRM over $($winrm.Transport) ($port): $errorMsg"
+            }
             if ($winrm -and $winrm.HttpsError) { $errorMsg += " (HTTPS tried first: $($winrm.HttpsError))" }
             return @{ Success = $false; Error = $errorMsg; WinRM = $winrm }
         }

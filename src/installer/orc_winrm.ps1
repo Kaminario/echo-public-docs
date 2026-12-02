@@ -71,31 +71,70 @@ function ResolveWinRMTransport {
     .SYNOPSIS
         Picks the WinRM transport for one host.
     .DESCRIPTION
-        For winrm_transport 'https' or 'http' returns it unchanged. For 'auto' runs a trivial
-        command over HTTPS; on success returns 'https', otherwise 'http' with the HTTPS error.
+        For winrm_transport 'https' or 'http' returns it unchanged. For 'auto':
+          1. TCP check of port 5986 (PortTimeoutMs). No answer (closed or firewalled):
+             'http' right away, without waiting for the WinRM open timeout.
+          2. A trivial command over HTTPS (ProbeTimeoutMs). Success: 'https'.
+             Authentication error (wrong password, locked account, access denied):
+             'https' with AuthError set, so the caller reports it and does not log on
+             again over HTTP (each attempt counts as a failed logon: lockout risk).
+             Any other error (SSL, listener, timeout): 'http' with the HTTPS error.
         HTTP itself is not probed here: the caller's connectivity test does that.
     .OUTPUTS
-        Hashtable: Transport ('https'|'http'), Reason (text for the log), HttpsError (or $null).
+        Hashtable: Transport ('https'|'http'), Reason (text for the log),
+        HttpsError (or $null), AuthError (or $null).
     #>
     param (
         [Parameter(Mandatory=$true)]
         $HostInfo,
         [Parameter(Mandatory=$false)]
-        [int]$ProbeTimeoutMs = 20000
+        [int]$ProbeTimeoutMs = 20000,
+        [Parameter(Mandatory=$false)]
+        [int]$PortTimeoutMs = 3000
     )
 
     $requested = if ($HostInfo.winrm_transport) { "$($HostInfo.winrm_transport)".ToLower() } else { 'auto' }
     if ($requested -eq 'https' -or $requested -eq 'http') {
-        return @{ Transport = $requested; Reason = "winrm_transport is '$requested'"; HttpsError = $null }
+        return @{ Transport = $requested; Reason = "winrm_transport is '$requested'"; HttpsError = $null; AuthError = $null }
     }
 
+    # 1. Port check: a firewalled port drops packets, which would cost the full WinRM timeout
+    $portOpen = $false
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    try {
+        $connect = $tcp.BeginConnect($HostInfo.host_addr, 5986, $null, $null)
+        if ($connect.AsyncWaitHandle.WaitOne($PortTimeoutMs, $false)) {
+            $tcp.EndConnect($connect)
+            $portOpen = $true
+        }
+    } catch {
+        $portOpen = $false
+    } finally {
+        $tcp.Close()
+    }
+    if (-not $portOpen) {
+        $httpsError = 'HTTPS (5986) port not reachable'
+        return @{ Transport = 'http'; Reason = $httpsError; HttpsError = $httpsError; AuthError = $null }
+    }
+
+    # 2. WinRM probe over HTTPS
     $probe = NewWinRMParams -HostInfo $HostInfo -Transport 'https' -OpenTimeoutMs $ProbeTimeoutMs
     try {
         Invoke-Command @probe -ScriptBlock { 1 } -ErrorAction Stop | Out-Null
-        return @{ Transport = 'https'; Reason = 'HTTPS (5986) connected'; HttpsError = $null }
+        return @{ Transport = 'https'; Reason = 'HTTPS (5986) connected'; HttpsError = $null; AuthError = $null }
     } catch {
         $httpsError = ("$($_.Exception.Message)" -split "`r?`n")[0].Trim()
-        return @{ Transport = 'http'; Reason = "HTTPS (5986) failed: $httpsError"; HttpsError = $httpsError }
+        # Win32 codes: 5 access denied, 1326 logon failure, 1327 account restriction,
+        # 1329 logon hours, 1330 password expired, 1331 account disabled, 1909 locked out
+        $authCodes = @(5, 1326, 1327, 1329, 1330, 1331, 1909)
+        $errorCode = $_.Exception.ErrorCode
+        $authPattern = 'Access is denied|logon failure|user name or password is incorrect|' +
+            'unknown user name|bad password|account .*(locked|disabled|expired)|password .*expired|' +
+            'credentials .*(rejected|invalid)'
+        if (($errorCode -is [int] -and $authCodes -contains $errorCode) -or $httpsError -match $authPattern) {
+            return @{ Transport = 'https'; Reason = "HTTPS (5986) authentication failed, not retried over HTTP: $httpsError"; HttpsError = $httpsError; AuthError = $httpsError }
+        }
+        return @{ Transport = 'http'; Reason = "HTTPS (5986) failed: $httpsError"; HttpsError = $httpsError; AuthError = $null }
     }
 }
 #endregion ResolveWinRMTransport

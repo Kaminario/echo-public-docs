@@ -442,9 +442,15 @@ Choose the transport with `winrm_transport` in the config (`common` or per
 host) or with `-WinRM` on the command line (overrides the config for all hosts):
 
 - `auto` (default): during the connectivity check, try HTTPS (5986) first; if
-  that fails, use HTTP (5985). The choice is made once per host and used for all
-  later steps. The log shows one line per host, for example:
-  `WinRM transport for server01: http (HTTPS (5986) failed: <error>)`.
+  that fails, use HTTP (5985). If port 5986 does not answer within 3 seconds
+  (no listener or blocked by a firewall), HTTP is used right away. The choice is
+  made once per host and used for all later steps. The log shows one line per
+  host, for example:
+  `WinRM transport for server01: http (HTTPS (5986) failed: <error>)` or
+  `WinRM transport for server01: http (HTTPS (5986) port not reachable)`.
+  An authentication error over HTTPS (wrong password, locked or disabled
+  account, access denied) fails the host without a second try over HTTP, so a
+  wrong password costs one failed logon per host, not two.
 - `https`: HTTPS only. Credential hosts forced to HTTPS are not added to
   TrustedHosts (the WinRM client checks TrustedHosts only for HTTP).
 - `http`: HTTP only (the behaviour of versions before 0.1.17).
