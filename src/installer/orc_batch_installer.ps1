@@ -107,7 +107,8 @@ function StartBatchInstallation {
                     }
                     InfoMessageRIS "Running installation script... (Debug: $($config.is_debug), DryRun: $($config.is_dry_run))"
                 } catch {
-                    ErrorMessageRIS "Failed to parse ConfigJson: $_"
+                    # Not $_: on Windows PowerShell 5.1 it holds the whole JSON, secrets included
+                    ErrorMessageRIS "Failed to parse ConfigJson (not valid JSON)"
                     return @{ Success = $false; Output = $null; Error = "Failed to parse configuration" }
                 }
 

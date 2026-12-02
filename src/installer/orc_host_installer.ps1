@@ -84,8 +84,8 @@ param (
 try {
     $Config = $ConfigJson | ConvertFrom-Json
 } catch {
-    Write-Error "Failed to parse ConfigJson parameter: $_"
-    throw
+    # Not $_ and no rethrow: on Windows PowerShell 5.1 the error holds the whole JSON, secrets included
+    throw "Failed to parse ConfigJson parameter (not valid JSON)"
 }
 
 # Extract parameters from config

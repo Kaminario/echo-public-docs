@@ -309,6 +309,10 @@ function ReadConfigFile {
         ErrorMessage "Cannot read configuration file '$ConfigFile': $($_.Exception.Message)"
         return $null
     }
+    if ([string]::IsNullOrWhiteSpace($configText)) {
+        ErrorMessage "Configuration file '$ConfigFile' is empty."
+        return $null
+    }
     try {
         $config = $configText | ConvertFrom-Json
     } catch {

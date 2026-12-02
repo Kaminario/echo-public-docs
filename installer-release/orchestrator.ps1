@@ -1153,6 +1153,10 @@ function ReadConfigFile {
         ErrorMessage "Cannot read configuration file '$ConfigFile': $($_.Exception.Message)"
         return $null
     }
+    if ([string]::IsNullOrWhiteSpace($configText)) {
+        ErrorMessage "Configuration file '$ConfigFile' is empty."
+        return $null
+    }
     try {
         $config = $configText | ConvertFrom-Json
     } catch {
@@ -2384,7 +2388,8 @@ function StartBatchInstallation {
                     }
                     InfoMessageRIS "Running installation script... (Debug: $($config.is_debug), DryRun: $($config.is_dry_run))"
                 } catch {
-                    ErrorMessageRIS "Failed to parse ConfigJson: $_"
+                    # Not $_: on Windows PowerShell 5.1 it holds the whole JSON, secrets included
+                    ErrorMessageRIS "Failed to parse ConfigJson (not valid JSON)"
                     return @{ Success = $false; Output = $null; Error = "Failed to parse configuration" }
                 }
                 # Create a new function with the script content and pass ConfigJson directly
@@ -2713,12 +2718,11 @@ function ResolveWinRMTransport {
         return @{ Transport = $requested; Reason = "winrm_transport is '$requested'"; HttpsError = $null; AuthError = $null }
     }
     # 1. Port check. Only a definite "no HTTPS here" skips the WinRM probe:
-    #    - connection refused (RST) or host/network unreachable (ICMP): nothing to reach
-    #      on 5986 -> HTTP at once;
+    #    - connection refused (RST): nothing listens on 5986 -> HTTP at once;
     #    - no answer within PortTimeoutMs: a firewall drops the packets -> HTTP, without
     #      waiting the full WinRM timeout. 7 s leaves room for one lost SYN (Windows
     #      retransmits after 3 s), so a slow HTTPS-only host is not sent to HTTP;
-    #    - any other error (IPv6 / name resolution in the check itself): run the probe.
+    #    - any other error (unreachable, IPv6, name resolution): run the probe.
     $portState = 'unknown'
     $tcp = $null
     try {
@@ -2734,25 +2738,17 @@ function ResolveWinRMTransport {
     } catch {
         $socketError = $_.Exception.InnerException
         if (-not ($socketError -is [System.Net.Sockets.SocketException])) { $socketError = $_.Exception }
-        # Refused, or rejected/unroutable on the way (ICMP unreachable): no HTTPS to wait for
-        $noHttps = @(
-            [System.Net.Sockets.SocketError]::ConnectionRefused,
-            [System.Net.Sockets.SocketError]::HostUnreachable,
-            [System.Net.Sockets.SocketError]::NetworkUnreachable,
-            [System.Net.Sockets.SocketError]::TimedOut
-        )
-        if ($socketError -is [System.Net.Sockets.SocketException] -and $noHttps -contains $socketError.SocketErrorCode) {
-            $portState = "$($socketError.SocketErrorCode)"
+        # Only a refusal is definite. Unreachable errors can be transient (host rebooting,
+        # no IPv6 route for one address family): let the WinRM probe decide.
+        if ($socketError -is [System.Net.Sockets.SocketException] -and
+            $socketError.SocketErrorCode -eq [System.Net.Sockets.SocketError]::ConnectionRefused) {
+            $portState = 'refused'
         }
     } finally {
         if ($tcp) { $tcp.Close() }
     }
-    if ($portState -ne 'open' -and $portState -ne 'unknown') {
-        $httpsError = switch ($portState) {
-            'ConnectionRefused' { 'HTTPS (5986) connection refused' }
-            'timeout'           { "HTTPS (5986) no answer within $PortTimeoutMs ms" }
-            default             { "HTTPS (5986) not reachable: $portState" }
-        }
+    if ($portState -eq 'refused' -or $portState -eq 'timeout') {
+        $httpsError = if ($portState -eq 'refused') { 'HTTPS (5986) connection refused' } else { "HTTPS (5986) no answer within $PortTimeoutMs ms" }
         return @{ Transport = 'http'; Reason = $httpsError; HttpsError = $httpsError; AuthError = $null }
     }
     # 2. WinRM probe over HTTPS
@@ -3848,8 +3844,8 @@ param (
 try {
     $Config = $ConfigJson | ConvertFrom-Json
 } catch {
-    Write-Error "Failed to parse ConfigJson parameter: $_"
-    throw
+    # Not $_ and no rethrow: on Windows PowerShell 5.1 the error holds the whole JSON, secrets included
+    throw "Failed to parse ConfigJson parameter (not valid JSON)"
 }
 # Extract parameters from config
 $FlexIP = $Config.flex_host_ip

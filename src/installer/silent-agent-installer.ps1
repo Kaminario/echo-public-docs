@@ -129,7 +129,8 @@ try {
     }
     $Config = $configContent | ConvertFrom-Json
 } catch {
-    Write-Error "Failed to read or parse configuration file: $_"
+    # Not $_: on Windows PowerShell 5.1 a JSON error holds the whole file, secrets included
+    Write-Error "Failed to read or parse configuration file (missing, unreadable or not valid JSON)"
     exit 1
 }
 
