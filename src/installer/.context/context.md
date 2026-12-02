@@ -23,6 +23,12 @@
 - `isHostConnectivityValid`: Tests basic connectivity using auth method
 - `EnsureHostsConnectivity`: Main function for connectivity validation
 
+### **orc_winrm.ps1** - WinRM Transport
+- `NewWinRMParams`: Connection parameters (host, credential, HTTPS options) for every Invoke-Command / New-PSSession
+- `ResolveWinRMTransport`: Picks HTTPS or HTTP per host (`winrm_transport` auto: HTTPS first, HTTP fallback)
+- `GetWinRMJobInitScript`: Defines the two helpers inside Start-Job processes (used by `Start-BatchJobProcessor`)
+- `ApplyWinRMTransportSetting`: Applies -WinRM / host / common `winrm_transport` and validates it
+
 ### **orc_uploader.ps1** - File Management
 - `EnsureLocalInstallers`: Downloads/locates installer files locally
 - `downloadInstaller`: Downloads files with caching support

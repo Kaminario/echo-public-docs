@@ -35,7 +35,7 @@ function GenerateConfigTemplate {
     $installDir = Read-Host "Target installation directory (press Enter for default)"
     $InstallToDirectory = $installDir.Trim()
 
-    $templateConfigJson = '{"installers":{"agent":{"path": ""},"vss": {"path": ""}},"common":{"install_agent":true,"install_vss":true,"install_to_directory":"","sdp_id":"sdp_id","sdp_user":"sdp_user","sdp_pass":"sdp_pass","sql_user":"sql_user","sql_pass":"sql_pass","sql_server":"host,port","flex_host_ip":"flex-ip","flex_user":"flex_user","flex_pass":"flex_pass","host_user":"host_user","host_pass":"host_pass","host_auth":"unset","mount_points_directory":"C:\\MountPoints"},"hosts":[{"host_addr":"host_ip","sql_user":"sql_user_1","sql_pass":"sql_pass_1"},"host_ip","host_ip"]}'
+    $templateConfigJson = '{"installers":{"agent":{"path": ""},"vss": {"path": ""}},"common":{"install_agent":true,"install_vss":true,"install_to_directory":"","sdp_id":"sdp_id","sdp_user":"sdp_user","sdp_pass":"sdp_pass","sql_user":"sql_user","sql_pass":"sql_pass","sql_server":"host,port","flex_host_ip":"flex-ip","flex_user":"flex_user","flex_pass":"flex_pass","host_user":"host_user","host_pass":"host_pass","host_auth":"unset","winrm_transport":"auto","mount_points_directory":"C:\\MountPoints"},"hosts":[{"host_addr":"host_ip","sql_user":"sql_user_1","sql_pass":"sql_pass_1"},"host_ip","host_ip"]}'
 
     # load template as json, make chages, and dump in a pretty way
     $ConfObj = $templateConfigJson | ConvertFrom-Json
@@ -123,7 +123,7 @@ function GenerateUpgradeConfigTemplate {
     }
 
     # Minimal template for upgrade mode
-    $templateConfigJson = '{"installers":{"agent":{"path":""},"vss":{"path":""}},"common":{"install_agent":true,"install_vss":true,"host_user":"host_user","host_pass":"host_pass","host_auth":"unset"},"hosts":["host_ip","host_ip","host_ip"]}'
+    $templateConfigJson = '{"installers":{"agent":{"path":""},"vss":{"path":""}},"common":{"install_agent":true,"install_vss":true,"host_user":"host_user","host_pass":"host_pass","host_auth":"unset","winrm_transport":"auto"},"hosts":["host_ip","host_ip","host_ip"]}'
 
     $ConfObj = $templateConfigJson | ConvertFrom-Json
     $ConfObj.common.install_vss = $InstallVSS
@@ -239,6 +239,9 @@ function constructHosts {
         # Initialize result field for storing job result after installation
         Add-Member -InputObject $hostObject -MemberType NoteProperty -Name "result" -Value $null -Force
 
+        # WinRM transport picked by the connectivity check ('https' or 'http'), see orc_winrm.ps1
+        Add-Member -InputObject $hostObject -MemberType NoteProperty -Name "winrm_resolved" -Value $null -Force
+
         $processedHosts += $hostObject
     }
     return $processedHosts
@@ -271,6 +274,7 @@ function ReadConfigFile {
     #     "host_user": "host_user",
     #     "host_pass": "host_pass",
     #     "host_auth": "credentials",  // or "active_directory"
+    #     "winrm_transport": "auto",   // optional: auto (default), https, http
     #     "mount_points_directory": "C:\\MountPoints"
     # },
     # "hosts": [
@@ -289,7 +293,11 @@ function ReadConfigFile {
         [string]$ConfigFile,
 
         [Parameter(Mandatory=$false)]
-        [switch]$Upgrade
+        [switch]$Upgrade,
+
+        # -WinRM from the command line; overrides winrm_transport of the config file
+        [Parameter(Mandatory=$false)]
+        [string]$WinRMTransport
     )
     if (-Not (Test-Path -Path $ConfigFile)) {
         Write-Error -Message "Configuration file not found: $ConfigFile"
@@ -355,6 +363,10 @@ function ReadConfigFile {
     }
 
     $config.hosts = constructHosts -CommonConfig $commonConfig -HostEntries $config.hosts
+
+    if ($config.hosts -and -not (ApplyWinRMTransportSetting -HostEntries $config.hosts -Override $WinRMTransport)) {
+        return $null
+    }
 
     # convert all common.pass to ConvertTo-SecureString
     if ($commonConfig.sdp_pass) {

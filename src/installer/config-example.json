@@ -25,6 +25,7 @@
       "host_user": "host_user",
       "host_pass": "host_pass",
       "host_auth": "credentials,active_directory",
+      "winrm_transport": "auto",
       "mount_points_directory": "C:\\MountPoints"
    },
    "hosts": [
@@ -37,7 +38,8 @@
     {
       "host_addr": "10.30.40.51",
       "install_agent": true,
-      "install_vss": false
+      "install_vss": false,
+      "winrm_transport": "https"
     },
     "10.30.40.52"
     ]

@@ -183,17 +183,10 @@ function StartBatchInstallation {
             $ArgumentList = @($ConfigJson, $HostSetupScript)
 
             # Prepare invoke command parameters - DIRECT EXECUTION (NO -AsJob)
-            $invokeParams = @{
-                ComputerName = $HostAddress
-                ScriptBlock = $remoteInstallationScript
-                ArgumentList = $ArgumentList
-            }
-
-            # Add credential parameter only if not using Kerberos
-            if ($hostInfo.host_auth -ne $ENUM_ACTIVE_DIRECTORY) {
-                $credential = New-Object System.Management.Automation.PSCredential($hostInfo.host_user, $hostInfo.host_pass)
-                $invokeParams['Credential'] = $credential
-            }
+            # Host, credential (credentials auth only) and WinRM transport resolved by the connectivity check
+            $invokeParams = NewWinRMParams -HostInfo $hostInfo
+            $invokeParams['ScriptBlock'] = $remoteInstallationScript
+            $invokeParams['ArgumentList'] = $ArgumentList
 
             InfoMessageIJS "Invoking installation script on $HostAddress..."
             $installResult = Invoke-Command @invokeParams -ErrorAction Stop

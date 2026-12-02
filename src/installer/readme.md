@@ -97,6 +97,7 @@ This installer is organized as a modular PowerShell system with the following co
 |--------|----------|-------------|
 | **orc_web_client.ps1** | HTTP/API client | REST calls to Flex/SDP APIs |
 | **orc_host_communication.ps1** | Host connectivity | PowerShell remoting, WinRM validation |
+| **orc_winrm.ps1** | WinRM transport | HTTPS-first/HTTP-fallback choice per host, connection parameters for every remote call |
 | **orc_mssql.ps1** | SQL Server integration | Connection strings, remote credential validation, retry logic |
 | **orc_sdp.ps1** | SDP integration | Silk Data Platform API connectivity |
 
@@ -310,6 +311,38 @@ The installer validates SQL credentials **before** uploading files to remote hos
 }
 ```
 
+#### WinRM Transport (HTTPS / HTTP)
+
+Every remote call (connectivity check, SQL validation, upload, installation)
+takes its connection parameters from `NewWinRMParams` in `orc_winrm.ps1`;
+don't call `Invoke-Command -ComputerName` / `New-PSSession` directly.
+
+- `winrm_transport` (`common` or per host) or `-WinRM` (overrides the config):
+  `auto` (default), `https`, `http`.
+- `auto`: the connectivity check (`ResolveWinRMTransport`) tries HTTPS (5986)
+  with a 20 s open timeout, falls back to HTTP (5985), and stores the result in
+  `host.winrm_resolved`; later jobs reuse it. One log line per host says which
+  transport was used and why HTTPS failed.
+- HTTPS skips the certificate checks (`-SkipCACheck -SkipCNCheck
+  -SkipRevocationCheck`): self-signed listener certificates work; Kerberos/NTLM
+  still authenticate. An *expired* listener certificate still fails with "The
+  SSL connection cannot be established": replace it with a new self-signed
+  certificate and recreate the HTTPS listener (see `installer-release/readme.md`,
+  Troubleshooting).
+- Jobs run in separate processes, so `Start-BatchJobProcessor` passes the
+  helpers to every job with `Start-Job -InitializationScript`
+  (`GetWinRMJobInitScript`). Keep the helpers free of script variables.
+- AD upload copies over SMB (`\\host\C$`, 445), not WinRM; `credentials` upload
+  uses `Copy-Item -ToSession` over WinRM.
+- TrustedHosts is updated only for `credentials` hosts not forced to `https`.
+
+```json
+{
+  "common": { "host_auth": "active_directory", "winrm_transport": "auto" },
+  "hosts": ["server01", { "host_addr": "server02", "winrm_transport": "https" }]
+}
+```
+
 **Database Server Configuration:**
 ```json
 {
@@ -496,6 +529,8 @@ Get-Help .\orchestrator.ps1 -Full
 | `MaxConcurrency` | Int | Parallel installation limit | No | 10 |
 | `DryRun` | Switch | Validation mode (no changes) | No | false |
 | `Force` | Switch | Force reprocessing all hosts, ignore completed tracking | No | false |
+| `Upgrade` | Switch | Upgrade mode: skip registration, run silent installers only | No | false |
+| `WinRM` | String | WinRM transport `auto` / `https` / `http`; overrides `winrm_transport` | No | config, else `auto` |
 | `Verbose` | Switch | Verbose logging output | No | false |
 | `Debug` | Switch | Debug-level logging | No | false |
 
@@ -520,6 +555,7 @@ Get-Help .\orchestrator.ps1 -Full
 | `host_auth` | String | `"active_directory"` or `"credentials"` | Yes |
 | `host_user` | String | Username (if credentials auth) | Conditional |
 | `host_pass` | String | Password (if credentials auth) | Conditional |
+| `winrm_transport` | String | `"auto"` (HTTPS 5986 first, HTTP 5985 fallback), `"https"` or `"http"` | No (default `auto`) |
 | `sql_user` | String | SQL Server username | Yes |
 | `sql_pass` | String | SQL Server password | Yes |
 | `sql_server` | String | Database server instance in "host,port" format (bypasses endpoint discovery) | No |

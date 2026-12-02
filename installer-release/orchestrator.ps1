@@ -35,6 +35,11 @@
     Only host connectivity and installer upload are performed, then silent installers are run.
     Use this to upgrade existing installations without re-registering hosts.
     Can be combined with -CreateConfigTemplate to generate a minimal config for upgrades.
+.PARAMETER WinRM
+    WinRM transport used to reach the hosts: auto, https or http.
+    auto tries HTTPS (port 5986) first and falls back to HTTP (port 5985), once per host.
+    Over HTTPS the certificate checks are skipped, so self-signed listener certificates work.
+    Overrides winrm_transport in the configuration file (common or per host; default auto).
 .EXAMPLE
     .\orchestrator.ps1 -ConfigPath ".\config.json"
     Installs Silk Echo on hosts specified in the configuration file using default MaxConcurrency of 10.
@@ -47,6 +52,9 @@
 .EXAMPLE
     .\orchestrator.ps1 -ConfigPath "config.json" -Debug
     Runs the installation with debug output enabled.
+.EXAMPLE
+    .\orchestrator.ps1 -ConfigPath "config.json" -WinRM https
+    Connects to all hosts over WinRM HTTPS (port 5986) only.
 .EXAMPLE
     Get-Help .\orchestrator.ps1 -Detailed
     Shows detailed help information for this script.
@@ -92,6 +100,7 @@
     Enable-PSRemoting
     ```
     The WinRm is listening by default to 5985(http) and 5986(https) ports.
+    The orchestrator tries HTTPS first and falls back to HTTP (see -WinRM and winrm_transport).
     Run to confirm on your target host:
     ```powershell
     WinRM enumerate winrm/config/listener
@@ -116,7 +125,10 @@ param (
     [Parameter(Mandatory=$false, HelpMessage="Optional path to a log file for full transcript of script execution")]
     [string]$Log,
     [Parameter(Mandatory=$false, HelpMessage="Upgrade mode: skip registration and run silent installers only")]
-    [switch]$Upgrade
+    [switch]$Upgrade,
+    [Parameter(Mandatory=$false, HelpMessage="WinRM transport: auto (HTTPS 5986 first, HTTP 5985 fallback), https or http. Overrides winrm_transport in the config file")]
+    [ValidateSet('auto', 'https', 'http')]
+    [string]$WinRM
 )
 Write-Host @"
 Copyright (c) 2025 Silk Technologies, Inc.
@@ -562,6 +574,8 @@ function Start-BatchJobProcessor {
     $spinnerChars = @('-', '\', '|', '/')
     $spinnerIndex = 0
     InfoMessage "Starting $JobDescription processing for $($Items.Count) item(s) with max concurrency: $MaxConcurrency..."
+    # Jobs run in separate processes: give each one the WinRM helpers (NewWinRMParams, ResolveWinRMTransport)
+    $jobInitScript = GetWinRMJobInitScript
     # Start jobs using dynamic batch processing pattern
     $jobs = @()
     $processedCount = 0
@@ -592,7 +606,7 @@ function Start-BatchJobProcessor {
         }
         # Start new job when slot is available
         DebugMessage "Starting $JobDescription job for item: $($item | ConvertTo-Json -Compress)"
-        $job = Start-Job -ScriptBlock $JobScriptBlock -ArgumentList $item
+        $job = Start-Job -InitializationScript $jobInitScript -ScriptBlock $JobScriptBlock -ArgumentList $item
         $startedCount++
         $jobs += @{
             Job = $job
@@ -903,7 +917,7 @@ function GenerateConfigTemplate {
     Write-Host "  - Provide a path (e.g., 'C:\CustomPath') to install components to a custom directory"
     $installDir = Read-Host "Target installation directory (press Enter for default)"
     $InstallToDirectory = $installDir.Trim()
-    $templateConfigJson = '{"installers":{"agent":{"path": ""},"vss": {"path": ""}},"common":{"install_agent":true,"install_vss":true,"install_to_directory":"","sdp_id":"sdp_id","sdp_user":"sdp_user","sdp_pass":"sdp_pass","sql_user":"sql_user","sql_pass":"sql_pass","sql_server":"host,port","flex_host_ip":"flex-ip","flex_user":"flex_user","flex_pass":"flex_pass","host_user":"host_user","host_pass":"host_pass","host_auth":"unset","mount_points_directory":"C:\\MountPoints"},"hosts":[{"host_addr":"host_ip","sql_user":"sql_user_1","sql_pass":"sql_pass_1"},"host_ip","host_ip"]}'
+    $templateConfigJson = '{"installers":{"agent":{"path": ""},"vss": {"path": ""}},"common":{"install_agent":true,"install_vss":true,"install_to_directory":"","sdp_id":"sdp_id","sdp_user":"sdp_user","sdp_pass":"sdp_pass","sql_user":"sql_user","sql_pass":"sql_pass","sql_server":"host,port","flex_host_ip":"flex-ip","flex_user":"flex_user","flex_pass":"flex_pass","host_user":"host_user","host_pass":"host_pass","host_auth":"unset","winrm_transport":"auto","mount_points_directory":"C:\\MountPoints"},"hosts":[{"host_addr":"host_ip","sql_user":"sql_user_1","sql_pass":"sql_pass_1"},"host_ip","host_ip"]}'
     # load template as json, make chages, and dump in a pretty way
     $ConfObj = $templateConfigJson | ConvertFrom-Json
     $ConfObj.common.install_vss = $InstallVSS
@@ -979,7 +993,7 @@ function GenerateUpgradeConfigTemplate {
         $InstallVSS = $false
     }
     # Minimal template for upgrade mode
-    $templateConfigJson = '{"installers":{"agent":{"path":""},"vss":{"path":""}},"common":{"install_agent":true,"install_vss":true,"host_user":"host_user","host_pass":"host_pass","host_auth":"unset"},"hosts":["host_ip","host_ip","host_ip"]}'
+    $templateConfigJson = '{"installers":{"agent":{"path":""},"vss":{"path":""}},"common":{"install_agent":true,"install_vss":true,"host_user":"host_user","host_pass":"host_pass","host_auth":"unset","winrm_transport":"auto"},"hosts":["host_ip","host_ip","host_ip"]}'
     $ConfObj = $templateConfigJson | ConvertFrom-Json
     $ConfObj.common.install_vss = $InstallVSS
     if ($UseKerberos) {
@@ -1074,6 +1088,8 @@ function constructHosts {
         }
         # Initialize result field for storing job result after installation
         Add-Member -InputObject $hostObject -MemberType NoteProperty -Name "result" -Value $null -Force
+        # WinRM transport picked by the connectivity check ('https' or 'http'), see orc_winrm.ps1
+        Add-Member -InputObject $hostObject -MemberType NoteProperty -Name "winrm_resolved" -Value $null -Force
         $processedHosts += $hostObject
     }
     return $processedHosts
@@ -1105,6 +1121,7 @@ function ReadConfigFile {
     #     "host_user": "host_user",
     #     "host_pass": "host_pass",
     #     "host_auth": "credentials",  // or "active_directory"
+    #     "winrm_transport": "auto",   // optional: auto (default), https, http
     #     "mount_points_directory": "C:\\MountPoints"
     # },
     # "hosts": [
@@ -1121,7 +1138,10 @@ function ReadConfigFile {
         [Parameter(Mandatory=$true)]
         [string]$ConfigFile,
         [Parameter(Mandatory=$false)]
-        [switch]$Upgrade
+        [switch]$Upgrade,
+        # -WinRM from the command line; overrides winrm_transport of the config file
+        [Parameter(Mandatory=$false)]
+        [string]$WinRMTransport
     )
     if (-Not (Test-Path -Path $ConfigFile)) {
         Write-Error -Message "Configuration file not found: $ConfigFile"
@@ -1178,6 +1198,9 @@ function ReadConfigFile {
         return $null
     }
     $config.hosts = constructHosts -CommonConfig $commonConfig -HostEntries $config.hosts
+    if ($config.hosts -and -not (ApplyWinRMTransportSetting -HostEntries $config.hosts -Override $WinRMTransport)) {
+        return $null
+    }
     # convert all common.pass to ConvertTo-SecureString
     if ($commonConfig.sdp_pass) {
         $commonConfig.sdp_pass = ConvertTo-SecureString -String $commonConfig.sdp_pass -AsPlainText -Force
@@ -1350,29 +1373,16 @@ function TestSQLConnectionRemote {
         }
     }
     try {
-        # Use the same authentication method already validated by EnsureHostsConnectivity
-        if ($HostInfo.host_auth -eq $ENUM_ACTIVE_DIRECTORY) {
-            # Use current domain credentials (Kerberos)
-            $result = Invoke-Command -ComputerName $HostInfo.host_addr `
-                                     -ScriptBlock $scriptBlock `
-                                     -ArgumentList $ConnectionString `
-                                     -ErrorAction Stop
-        }
-        elseif ($HostInfo.host_auth -eq $ENUM_CREDENTIALS) {
-            # Use explicit credentials
-            $credential = New-Object System.Management.Automation.PSCredential($HostInfo.host_user, $HostInfo.host_pass)
-            $sessionOption = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck
-            $result = Invoke-Command -ComputerName $HostInfo.host_addr `
-                                     -Credential $credential `
-                                     -SessionOption $sessionOption `
-                                     -ScriptBlock $scriptBlock `
-                                     -ArgumentList $ConnectionString `
-                                     -ErrorAction Stop
-        }
-        else {
+        # Use the same authentication method and WinRM transport already validated by EnsureHostsConnectivity
+        if ($HostInfo.host_auth -ne $ENUM_ACTIVE_DIRECTORY -and $HostInfo.host_auth -ne $ENUM_CREDENTIALS) {
             ErrorMessage "Invalid host_auth value for $($HostInfo.host_addr): $($HostInfo.host_auth)"
             return $false
         }
+        $remoteParams = NewWinRMParams -HostInfo $HostInfo
+        $result = Invoke-Command @remoteParams `
+                                 -ScriptBlock $scriptBlock `
+                                 -ArgumentList $ConnectionString `
+                                 -ErrorAction Stop
         if ($result.Success) {
             InfoMessage "SQL credential validation successful for $($HostInfo.host_addr)"
             return $true
@@ -1485,26 +1495,14 @@ function TestSQLCredentialsInParallel {
         try {
             InfoMessageSQL "Testing SQL credentials for host $($HostInfo.host_addr)..."
             # Execute remote test
-            $result = $null
-            if ($HostInfo.host_auth -eq $ENUM_ACTIVE_DIRECTORY) {
-                $result = Invoke-Command -ComputerName $HostInfo.host_addr `
-                                         -ScriptBlock $remoteTestScript `
-                                         -ArgumentList $HostInfo.sql_connection_string, $GetMSSQLHostPortsScript `
-                                         -ErrorAction Stop
-            }
-            elseif ($HostInfo.host_auth -eq $ENUM_CREDENTIALS) {
-                $credential = New-Object System.Management.Automation.PSCredential($HostInfo.host_user, $HostInfo.host_pass)
-                $sessionOption = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck
-                $result = Invoke-Command -ComputerName $HostInfo.host_addr `
-                                         -Credential $credential `
-                                         -SessionOption $sessionOption `
-                                         -ScriptBlock $remoteTestScript `
-                                         -ArgumentList $HostInfo.sql_connection_string, $GetMSSQLHostPortsScript `
-                                         -ErrorAction Stop
-            }
-            else {
+            if ($HostInfo.host_auth -ne $ENUM_ACTIVE_DIRECTORY -and $HostInfo.host_auth -ne $ENUM_CREDENTIALS) {
                 return @{ Success = $false; Error = "Invalid host_auth value"; ErrorType = 'connection_error' }
             }
+            $remoteParams = NewWinRMParams -HostInfo $HostInfo
+            $result = Invoke-Command @remoteParams `
+                                     -ScriptBlock $remoteTestScript `
+                                     -ArgumentList $HostInfo.sql_connection_string, $GetMSSQLHostPortsScript `
+                                     -ErrorAction Stop
             if ($result.Success) {
                 InfoMessageSQL "SQL validation successful for $($HostInfo.host_addr)"
                 return @{ Success = $true; Error = $null; ErrorType = $null; ConnectionString = $result.ConnectionString }
@@ -2047,13 +2045,9 @@ function UploadInstallersToHosts {
                 return $RemoteDir
             }
             $stdErrOut += "Preparing remote directory on $($HostInfo.host_addr)..."
-            if ($HostInfo.host_auth -eq $ENUM_ACTIVE_DIRECTORY) {
-                $result = Invoke-Command -ComputerName $HostInfo.host_addr -ScriptBlock $scriptBlock -ArgumentList $remoteDir -ErrorAction Stop
-            } elseif ($HostInfo.host_auth -eq $ENUM_CREDENTIALS) {
-                $credential = New-Object System.Management.Automation.PSCredential($HostInfo.host_user, $HostInfo.host_pass)
-                $sessionOption = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck
-                $result = Invoke-Command -ComputerName $HostInfo.host_addr -Credential $credential -ScriptBlock $scriptBlock -SessionOption $sessionOption -ArgumentList $remoteDir -ErrorAction Stop
-            }
+            # WinRM transport (HTTPS/HTTP) as resolved by the connectivity check
+            $remoteParams = NewWinRMParams -HostInfo $HostInfo
+            $result = Invoke-Command @remoteParams -ScriptBlock $scriptBlock -ArgumentList $remoteDir -ErrorAction Stop
             $stdErrOut += "Remote directory prepared on $($HostInfo.host_addr): $remoteDir"
             # Copy each installer file
             foreach ($installerType in $LocalPaths.Keys) {
@@ -2067,10 +2061,11 @@ function UploadInstallersToHosts {
                 $stdErrOut += "Copying $installerType installer to $($HostInfo.host_addr)..."
                 $remotePath = "$remoteDir\$fileName"
                 if ($HostInfo.host_auth -eq $ENUM_ACTIVE_DIRECTORY) {
+                    # SMB (admin share C$, port 445), not WinRM: winrm_transport does not apply here
                     $remotePathUnc = "\\$($HostInfo.host_addr)\C$\$remoteRelDir\$fileName"
                     Copy-Item -Path $localPath -Destination $remotePathUnc -Force -ErrorAction Stop
                 } elseif ($HostInfo.host_auth -eq $ENUM_CREDENTIALS) {
-                    $session = New-PSSession -ComputerName $HostInfo.host_addr -Credential $credential -SessionOption $sessionOption -ErrorAction Stop
+                    $session = New-PSSession @remoteParams -ErrorAction Stop
                     Copy-Item -Path $localPath -Destination $remotePath -ToSession $session -Force -ErrorAction Stop
                     Remove-PSSession $session -ErrorAction SilentlyContinue
                 }
@@ -2449,16 +2444,10 @@ function StartBatchInstallation {
             # Prepare argument list with ConfigJson and Script
             $ArgumentList = @($ConfigJson, $HostSetupScript)
             # Prepare invoke command parameters - DIRECT EXECUTION (NO -AsJob)
-            $invokeParams = @{
-                ComputerName = $HostAddress
-                ScriptBlock = $remoteInstallationScript
-                ArgumentList = $ArgumentList
-            }
-            # Add credential parameter only if not using Kerberos
-            if ($hostInfo.host_auth -ne $ENUM_ACTIVE_DIRECTORY) {
-                $credential = New-Object System.Management.Automation.PSCredential($hostInfo.host_user, $hostInfo.host_pass)
-                $invokeParams['Credential'] = $credential
-            }
+            # Host, credential (credentials auth only) and WinRM transport resolved by the connectivity check
+            $invokeParams = NewWinRMParams -HostInfo $hostInfo
+            $invokeParams['ScriptBlock'] = $remoteInstallationScript
+            $invokeParams['ArgumentList'] = $ArgumentList
             InfoMessageIJS "Invoking installation script on $HostAddress..."
             $installResult = Invoke-Command @invokeParams -ErrorAction Stop
             if ($installResult -and $installResult.Success) {
@@ -2621,6 +2610,138 @@ function SaveInstallationResults {
 #endregion SaveInstallationResults
 #endregion Batch Installation Orchestration
 #endregion orc_batch_installer
+# NewWinRMParams, ResolveWinRMTransport, GetWinRMJobInitScript, ApplyWinRMTransportSetting
+#region orc_winrm
+#region WinRM
+# WinRM transport used to reach a host (config key winrm_transport, or -WinRM):
+#   auto  - try HTTPS (5986) first, fall back to HTTP (5985). Decided once per host by the
+#           connectivity check and stored in host.winrm_resolved for all later calls.
+#   https - HTTPS only.
+#   http  - HTTP only (the behaviour before winrm_transport existed).
+# Over HTTPS the certificate checks (CA, CN, revocation) are skipped so self-signed listener
+# certificates work; Kerberos/NTLM still authenticate the user.
+#
+# The remote calls run inside Start-Job processes, which do not see the functions of this
+# script. Start-BatchJobProcessor therefore defines NewWinRMParams and ResolveWinRMTransport
+# in every job through GetWinRMJobInitScript. Keep both functions self-contained: no script
+# variables, constants or logging functions.
+Set-Variable -Name WINRM_TRANSPORTS -Value @('auto', 'https', 'http') -Option AllScope -Scope Script
+#region NewWinRMParams
+function NewWinRMParams {
+    <#
+    .SYNOPSIS
+        Returns the connection parameters for Invoke-Command / New-PSSession to one host.
+    .DESCRIPTION
+        Splat the result: Invoke-Command @params -ScriptBlock {...}.
+        Contains ComputerName, Credential (credentials auth only) and, for HTTPS,
+        UseSSL and a SessionOption that skips the certificate checks.
+    .PARAMETER HostInfo
+        Host object (host_addr, host_auth, host_user, host_pass, winrm_resolved, winrm_transport).
+    .PARAMETER Transport
+        'https' or 'http'. Defaults to the transport resolved by the connectivity check.
+    .PARAMETER OpenTimeoutMs
+        Optional session open timeout in milliseconds.
+    #>
+    param (
+        [Parameter(Mandatory=$true)]
+        $HostInfo,
+        [Parameter(Mandatory=$false)]
+        [string]$Transport,
+        [Parameter(Mandatory=$false)]
+        [int]$OpenTimeoutMs = 0
+    )
+    if (-not $Transport) { $Transport = $HostInfo.winrm_resolved }
+    # Not resolved yet: a forced transport is used as is, 'auto' falls back to HTTP
+    if (-not $Transport -and $HostInfo.winrm_transport -eq 'https') { $Transport = 'https' }
+    $params = @{ ComputerName = $HostInfo.host_addr }
+    # Literal value of $ENUM_CREDENTIALS: constants are not available inside jobs
+    if ($HostInfo.host_auth -eq 'credentials') {
+        $params.Credential = New-Object System.Management.Automation.PSCredential($HostInfo.host_user, $HostInfo.host_pass)
+    }
+    $optionParams = @{}
+    if ($OpenTimeoutMs -gt 0) { $optionParams.OpenTimeout = $OpenTimeoutMs }
+    if ($Transport -eq 'https') {
+        $params.UseSSL = $true
+        $optionParams.SkipCACheck = $true
+        $optionParams.SkipCNCheck = $true
+        $optionParams.SkipRevocationCheck = $true
+    }
+    if ($optionParams.Count -gt 0) {
+        $params.SessionOption = New-PSSessionOption @optionParams
+    }
+    return $params
+}
+#endregion NewWinRMParams
+#region ResolveWinRMTransport
+function ResolveWinRMTransport {
+    <#
+    .SYNOPSIS
+        Picks the WinRM transport for one host.
+    .DESCRIPTION
+        For winrm_transport 'https' or 'http' returns it unchanged. For 'auto' runs a trivial
+        command over HTTPS; on success returns 'https', otherwise 'http' with the HTTPS error.
+        HTTP itself is not probed here: the caller's connectivity test does that.
+    .OUTPUTS
+        Hashtable: Transport ('https'|'http'), Reason (text for the log), HttpsError (or $null).
+    #>
+    param (
+        [Parameter(Mandatory=$true)]
+        $HostInfo,
+        [Parameter(Mandatory=$false)]
+        [int]$ProbeTimeoutMs = 20000
+    )
+    $requested = if ($HostInfo.winrm_transport) { "$($HostInfo.winrm_transport)".ToLower() } else { 'auto' }
+    if ($requested -eq 'https' -or $requested -eq 'http') {
+        return @{ Transport = $requested; Reason = "winrm_transport is '$requested'"; HttpsError = $null }
+    }
+    $probe = NewWinRMParams -HostInfo $HostInfo -Transport 'https' -OpenTimeoutMs $ProbeTimeoutMs
+    try {
+        Invoke-Command @probe -ScriptBlock { 1 } -ErrorAction Stop | Out-Null
+        return @{ Transport = 'https'; Reason = 'HTTPS (5986) connected'; HttpsError = $null }
+    } catch {
+        $httpsError = ("$($_.Exception.Message)" -split "`r?`n")[0].Trim()
+        return @{ Transport = 'http'; Reason = "HTTPS (5986) failed: $httpsError"; HttpsError = $httpsError }
+    }
+}
+#endregion ResolveWinRMTransport
+#region GetWinRMJobInitScript
+function GetWinRMJobInitScript {
+    # Start-Job -InitializationScript that defines the WinRM helpers inside a job process
+    $definitions = foreach ($name in @('NewWinRMParams', 'ResolveWinRMTransport')) {
+        "function global:$name {`n$((Get-Command -Name $name -CommandType Function).Definition)`n}"
+    }
+    return [ScriptBlock]::Create($definitions -join "`n")
+}
+#endregion GetWinRMJobInitScript
+#region ApplyWinRMTransportSetting
+function ApplyWinRMTransportSetting {
+    <#
+    .SYNOPSIS
+        Sets and validates winrm_transport on every host.
+    .DESCRIPTION
+        Precedence: -WinRM on the command line, then the host entry, then common, then 'auto'.
+        Returns $false if a host has an invalid value.
+    #>
+    param (
+        [Parameter(Mandatory=$true)]
+        [Array]$HostEntries,
+        [Parameter(Mandatory=$false)]
+        [string]$Override
+    )
+    foreach ($hostInfo in $HostEntries) {
+        $value = if ($Override) { $Override } elseif ($hostInfo.winrm_transport) { "$($hostInfo.winrm_transport)" } else { 'auto' }
+        $value = $value.ToLower()
+        if ($WINRM_TRANSPORTS -notcontains $value) {
+            ErrorMessage "Host '$($hostInfo.host_addr)' has invalid winrm_transport '$value'. Must be one of: $($WINRM_TRANSPORTS -join ', ')."
+            return $false
+        }
+        Add-Member -InputObject $hostInfo -MemberType NoteProperty -Name "winrm_transport" -Value $value -Force
+    }
+    return $true
+}
+#endregion ApplyWinRMTransportSetting
+#endregion WinRM
+#endregion orc_winrm
 # EnsureHostsConnectivity
 #region orc_host_communication
 #region addHostsToTrustedHosts
@@ -2786,20 +2907,15 @@ function isHostConnectivityValid {
                 "ERROR: $($_.Exception.Message)"
             }
         }
-        if ($HostInfo.host_auth -eq $ENUM_ACTIVE_DIRECTORY) {
-            # Use current credentials for Active Directory authentication
-            InfoMessage "Testing connectivity to $($HostInfo.host_addr) using $ENUM_ACTIVE_DIRECTORY authentication..."
-            $result = Invoke-Command -ComputerName $HostInfo.host_addr -ScriptBlock $scriptBlock -ErrorAction Stop
-        } elseif ($HostInfo.host_auth -eq $ENUM_CREDENTIALS) {
-            # Create credential object for explicit authentication
-            $credential = New-Object System.Management.Automation.PSCredential($HostInfo.host_user, $HostInfo.host_pass)
-            # Use session options for better compatibility
-            $sessionOption = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck
-            InfoMessage "Testing connectivity to $($HostInfo.host_addr) using $ENUM_CREDENTIALS authentication..."
-            $result = Invoke-Command -ComputerName $HostInfo.host_addr -Credential $credential -ScriptBlock $scriptBlock -SessionOption $sessionOption -ErrorAction Stop
-        } else {
+        if ($HostInfo.host_auth -ne $ENUM_ACTIVE_DIRECTORY -and $HostInfo.host_auth -ne $ENUM_CREDENTIALS) {
             return $false
         }
+        InfoMessage "Testing connectivity to $($HostInfo.host_addr) using $($HostInfo.host_auth) authentication..."
+        $winrm = ResolveWinRMTransport -HostInfo $HostInfo
+        InfoMessage "WinRM transport for $($HostInfo.host_addr): $($winrm.Transport) ($($winrm.Reason))"
+        $remoteParams = NewWinRMParams -HostInfo $HostInfo -Transport $winrm.Transport
+        $result = Invoke-Command @remoteParams -ScriptBlock $scriptBlock -ErrorAction Stop
+        $HostInfo.winrm_resolved = $winrm.Transport
         InfoMessage "Successfully connected to $($HostInfo.host_addr) with result: $result"
         # Check if result indicates an error
         if ($result -and $result.ToString().StartsWith("ERROR:")) {
@@ -2866,7 +2982,11 @@ function EnsureHostsConnectivity {
             return @($hostEntries | Where-Object { $_.issues.Count -gt 0 })
         }
         try{
-            addHostsToTrustedHosts -hostEntries $credHosts
+            # The WinRM client checks TrustedHosts only for HTTP; hosts forced to HTTPS skip it
+            $httpCredHosts = @($credHosts | Where-Object { $_.winrm_transport -ne 'https' })
+            if ($httpCredHosts.Count -gt 0) {
+                addHostsToTrustedHosts -hostEntries $httpCredHosts
+            }
         } catch {
             # print exception mesage
             ErrorMessage "$_"
@@ -2896,6 +3016,7 @@ function testHostsConnectivityInParallel {
         param($HostInfo, $ENUM_ACTIVE_DIRECTORY, $ENUM_CREDENTIALS)
         function InfoMessageCJS { param($message) Write-Host "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') - Host[$env:COMPUTERNAME] - ConnJob - [INFO] $message"}
         # Connectivity test logic (same as isHostConnectivityValid but in job)
+        $winrm = $null
         try {
             $scriptBlock = {
                 try {
@@ -2904,25 +3025,25 @@ function testHostsConnectivityInParallel {
                     "ERROR: $($_.Exception.Message)"
                 }
             }
-            if ($HostInfo.host_auth -eq $ENUM_ACTIVE_DIRECTORY) {
-                InfoMessageCJS "Testing connectivity to $($HostInfo.host_addr) using $ENUM_ACTIVE_DIRECTORY authentication..."
-                $result = Invoke-Command -ComputerName $HostInfo.host_addr -ScriptBlock $scriptBlock -ErrorAction Stop
-            } elseif ($HostInfo.host_auth -eq $ENUM_CREDENTIALS) {
-                $credential = New-Object System.Management.Automation.PSCredential($HostInfo.host_user, $HostInfo.host_pass)
-                $sessionOption = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck
-                InfoMessageCJS "Testing connectivity to $($HostInfo.host_addr) using $ENUM_CREDENTIALS authentication..."
-                $result = Invoke-Command -ComputerName $HostInfo.host_addr -Credential $credential -ScriptBlock $scriptBlock -SessionOption $sessionOption -ErrorAction Stop
-            } else {
-                return @{ Success = $false; Error = "Invalid authentication method" }
+            if ($HostInfo.host_auth -ne $ENUM_ACTIVE_DIRECTORY -and $HostInfo.host_auth -ne $ENUM_CREDENTIALS) {
+                return @{ Success = $false; Error = "Invalid authentication method"; WinRM = $null }
             }
+            InfoMessageCJS "Testing connectivity to $($HostInfo.host_addr) using $($HostInfo.host_auth) authentication..."
+            # auto: HTTPS first, HTTP fallback. The result is cached in host.winrm_resolved.
+            $winrm = ResolveWinRMTransport -HostInfo $HostInfo
+            $remoteParams = NewWinRMParams -HostInfo $HostInfo -Transport $winrm.Transport
+            $result = Invoke-Command @remoteParams -ScriptBlock $scriptBlock -ErrorAction Stop
             InfoMessageCJS "Successfully connected to $($HostInfo.host_addr) with result: $result"
             # Check if result indicates an error
             if ($result -and $result.ToString().StartsWith("ERROR:")) {
-                return @{ Success = $false; Error = "Remote command execution failed: $result" }
+                return @{ Success = $false; Error = "Remote command execution failed: $result"; WinRM = $winrm }
             }
-            return @{ Success = $true; Error = $null }
+            return @{ Success = $true; Error = $null; WinRM = $winrm }
         } catch {
-            return @{ Success = $false; Error = $_.Exception.Message }
+            $errorMsg = $_.Exception.Message
+            if ($winrm) { $errorMsg = "WinRM over $($winrm.Transport): $errorMsg" }
+            if ($winrm -and $winrm.HttpsError) { $errorMsg += " (HTTPS tried first: $($winrm.HttpsError))" }
+            return @{ Success = $false; Error = $errorMsg; WinRM = $winrm }
         }
     }
     # Result processor
@@ -2932,7 +3053,11 @@ function testHostsConnectivityInParallel {
         $hostInfo = $JobInfo.Item
         if ($job.State -eq 'Completed') {
             $testResult = Receive-Job -Job $job
+            if ($testResult -and $testResult.WinRM) {
+                InfoMessage "WinRM transport for $($hostInfo.host_addr): $($testResult.WinRM.Transport) ($($testResult.WinRM.Reason))"
+            }
             if ($testResult -and $testResult.Success) {
+                $hostInfo.winrm_resolved = $testResult.WinRM.Transport
                 InfoMessage "Successfully verified connectivity to $($hostInfo.host_addr)"
             } else {
                 $errorMsg = if ($testResult.Error) { $testResult.Error } else { "Unknown connectivity error" }
@@ -3512,9 +3637,9 @@ if (-Not $ConfigPath) {
     Exit 1
 }
 if ($Upgrade) {
-    $config = ReadConfigFile -ConfigFile $ConfigPath -Upgrade
+    $config = ReadConfigFile -ConfigFile $ConfigPath -Upgrade -WinRMTransport $WinRM
 } else {
-    $config = ReadConfigFile -ConfigFile $ConfigPath
+    $config = ReadConfigFile -ConfigFile $ConfigPath -WinRMTransport $WinRM
 }
 if (-Not $config) {
     ErrorMessage "Failed to read the configuration file. Please ensure it is a valid JSON file."
@@ -3538,6 +3663,11 @@ if ($DryRun) {
     ImportantMessage "Mode: UPGRADE (Silent installers only)"
 } else {
     ImportantMessage "Mode: LIVE INSTALLATION"
+}
+if ($WinRM) {
+    ImportantMessage "WinRM transport: $WinRM (set by -WinRM for all hosts)"
+} else {
+    InfoMessage "WinRM transport: per host winrm_transport from the config file (default auto: HTTPS first, then HTTP)"
 }
 if ($Force) {
     ImportantMessage "Force Mode: ENABLED (Ignoring completed hosts tracking)"
