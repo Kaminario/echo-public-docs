@@ -306,6 +306,7 @@ function ReadConfigFile {
     try {
         $config = Get-Content -Path $ConfigFile | ConvertFrom-Json
     } catch {
+        ErrorMessage "Configuration file '$ConfigFile' is not valid JSON: $($_.Exception.Message)"
         return $null
     }
 

@@ -559,7 +559,7 @@ if ($Upgrade) {
     $config = ReadConfigFile -ConfigFile $ConfigPath -WinRMTransport $WinRM
 }
 if (-Not $config) {
-    ErrorMessage "Failed to read the configuration file. Please ensure it is a valid JSON file."
+    ErrorMessage "Invalid configuration file: $ConfigPath. See the error above."
     Exit 1
 }
 

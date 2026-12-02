@@ -320,7 +320,7 @@ don't call `Invoke-Command -ComputerName` / `New-PSSession` directly.
 - `winrm_transport` (`common` or per host) or `-WinRM` (overrides the config):
   `auto` (default), `https`, `http`.
 - `auto`: the connectivity check (`ResolveWinRMTransport`) first checks that
-  TCP 5986 answers (3 s; a firewalled port goes straight to HTTP), then tries
+  TCP 5986 answers (7 s; refused or no answer goes straight to HTTP), then tries
   HTTPS with a 20 s open timeout, falls back to HTTP (5985), and stores the
   result in `host.winrm_resolved`; later jobs reuse it. One log line per host
   says which transport was used and why HTTPS failed. An authentication error
