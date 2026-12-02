@@ -454,7 +454,7 @@ host) or with `-WinRM` on the command line (overrides the config for all hosts):
   wrong password costs one failed logon per host, not two.
 - `https`: HTTPS only. Credential hosts forced to HTTPS are not added to
   TrustedHosts (the WinRM client checks TrustedHosts only for HTTP).
-- `http`: HTTP only (the behaviour of versions before 0.1.17).
+- `http`: HTTP only (the behaviour of versions before 0.1.18).
 
 ```json
 {
