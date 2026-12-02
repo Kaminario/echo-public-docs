@@ -141,13 +141,9 @@ function UploadInstallersToHosts {
                 return $RemoteDir
             }
             $stdErrOut += "Preparing remote directory on $($HostInfo.host_addr)..."
-            if ($HostInfo.host_auth -eq $ENUM_ACTIVE_DIRECTORY) {
-                $result = Invoke-Command -ComputerName $HostInfo.host_addr -ScriptBlock $scriptBlock -ArgumentList $remoteDir -ErrorAction Stop
-            } elseif ($HostInfo.host_auth -eq $ENUM_CREDENTIALS) {
-                $credential = New-Object System.Management.Automation.PSCredential($HostInfo.host_user, $HostInfo.host_pass)
-                $sessionOption = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck
-                $result = Invoke-Command -ComputerName $HostInfo.host_addr -Credential $credential -ScriptBlock $scriptBlock -SessionOption $sessionOption -ArgumentList $remoteDir -ErrorAction Stop
-            }
+            # WinRM transport (HTTPS/HTTP) as resolved by the connectivity check
+            $remoteParams = NewWinRMParams -HostInfo $HostInfo
+            $result = Invoke-Command @remoteParams -ScriptBlock $scriptBlock -ArgumentList $remoteDir -ErrorAction Stop
 
             $stdErrOut += "Remote directory prepared on $($HostInfo.host_addr): $remoteDir"
 
@@ -167,10 +163,11 @@ function UploadInstallersToHosts {
                 $remotePath = "$remoteDir\$fileName"
 
                 if ($HostInfo.host_auth -eq $ENUM_ACTIVE_DIRECTORY) {
+                    # SMB (admin share C$, port 445), not WinRM: winrm_transport does not apply here
                     $remotePathUnc = "\\$($HostInfo.host_addr)\C$\$remoteRelDir\$fileName"
                     Copy-Item -Path $localPath -Destination $remotePathUnc -Force -ErrorAction Stop
                 } elseif ($HostInfo.host_auth -eq $ENUM_CREDENTIALS) {
-                    $session = New-PSSession -ComputerName $HostInfo.host_addr -Credential $credential -SessionOption $sessionOption -ErrorAction Stop
+                    $session = New-PSSession @remoteParams -ErrorAction Stop
                     Copy-Item -Path $localPath -Destination $remotePath -ToSession $session -Force -ErrorAction Stop
                     Remove-PSSession $session -ErrorAction SilentlyContinue
                 }

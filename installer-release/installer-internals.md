@@ -181,13 +181,13 @@ flowchart TD
 | Service / Port             | Purpose                                                         |
 | -------------------------- | --------------------------------------------------------------- |
 | WinRM service running      | `Enable-PSRemoting` on each host                                |
-| TCP 5985 (HTTP WinRM)      | Default remoting transport                                      |
-| TCP 5986 (HTTPS WinRM)     | Alternative remoting transport                                  |
-| TCP 445 (SMB / admin$)     | Used for `Copy-Item -ToSession` and AD UNC copy                 |
+| TCP 5986 (HTTPS WinRM)     | Tried first (`winrm_transport` `auto`, default) or forced with `https`; certificate checks skipped |
+| TCP 5985 (HTTP WinRM)      | Fallback when HTTPS fails (`auto`), or forced with `http`       |
+| TCP 445 (SMB / C$)         | AD upload (UNC copy to `\\host\C$`); `credentials` upload uses `Copy-Item -ToSession` over WinRM |
 | SQL Server (TCP 1433 / discovered) | Agent prerequisite; `GetMSSQLHostPorts` enumerates active listeners |
 | Outbound HTTPS 443 → Flex  | Agent registration, SDP discovery                               |
 | Outbound HTTPS → SDP (`mc_https_port`) | VSS Provider connection                              |
-| TrustedHosts entry         | Added automatically by orchestrator when `host_auth = credentials` |
+| TrustedHosts entry         | Added automatically by orchestrator when `host_auth = credentials` (not for hosts forced to `https`) |
 
 ### External services consumed
 

@@ -46,6 +46,12 @@
     Use this to upgrade existing installations without re-registering hosts.
     Can be combined with -CreateConfigTemplate to generate a minimal config for upgrades.
 
+.PARAMETER WinRM
+    WinRM transport used to reach the hosts: auto, https or http.
+    auto tries HTTPS (port 5986) first and falls back to HTTP (port 5985), once per host.
+    Over HTTPS the certificate checks are skipped, so self-signed listener certificates work.
+    Overrides winrm_transport in the configuration file (common or per host; default auto).
+
 .EXAMPLE
     .\orchestrator.ps1 -ConfigPath ".\config.json"
 
@@ -65,6 +71,11 @@
     .\orchestrator.ps1 -ConfigPath "config.json" -Debug
 
     Runs the installation with debug output enabled.
+
+.EXAMPLE
+    .\orchestrator.ps1 -ConfigPath "config.json" -WinRM https
+
+    Connects to all hosts over WinRM HTTPS (port 5986) only.
 
 .EXAMPLE
     Get-Help .\orchestrator.ps1 -Detailed
@@ -129,6 +140,7 @@
     ```
 
     The WinRm is listening by default to 5985(http) and 5986(https) ports.
+    The orchestrator tries HTTPS first and falls back to HTTP (see -WinRM and winrm_transport).
     Run to confirm on your target host:
     ```powershell
     WinRM enumerate winrm/config/listener
@@ -162,7 +174,11 @@ param (
     [string]$Log,
 
     [Parameter(Mandatory=$false, HelpMessage="Upgrade mode: skip registration and run silent installers only")]
-    [switch]$Upgrade
+    [switch]$Upgrade,
+
+    [Parameter(Mandatory=$false, HelpMessage="WinRM transport: auto (HTTPS 5986 first, HTTP 5985 fallback), https or http. Overrides winrm_transport in the config file")]
+    [ValidateSet('auto', 'https', 'http')]
+    [string]$WinRM
 )
 
 Write-Host @"
@@ -267,6 +283,8 @@ $script:processedHostsFile = $processedHostsFile
 . ./orc_invoke_remote_install.ps1
 # StartBatchInstallation, SaveInstallationResults
 . ./orc_batch_installer.ps1
+# NewWinRMParams, ResolveWinRMTransport, GetWinRMJobInitScript, ApplyWinRMTransportSetting
+. ./orc_winrm.ps1
 # EnsureHostsConnectivity
 . ./orc_host_communication.ps1
 # GetHostInstallScript
@@ -536,12 +554,12 @@ if (-Not $ConfigPath) {
 }
 
 if ($Upgrade) {
-    $config = ReadConfigFile -ConfigFile $ConfigPath -Upgrade
+    $config = ReadConfigFile -ConfigFile $ConfigPath -Upgrade -WinRMTransport $WinRM
 } else {
-    $config = ReadConfigFile -ConfigFile $ConfigPath
+    $config = ReadConfigFile -ConfigFile $ConfigPath -WinRMTransport $WinRM
 }
 if (-Not $config) {
-    ErrorMessage "Failed to read the configuration file. Please ensure it is a valid JSON file."
+    ErrorMessage "Invalid configuration file: $ConfigPath. See the error above."
     Exit 1
 }
 
@@ -566,6 +584,12 @@ if ($DryRun) {
     ImportantMessage "Mode: UPGRADE (Silent installers only)"
 } else {
     ImportantMessage "Mode: LIVE INSTALLATION"
+}
+
+if ($WinRM) {
+    ImportantMessage "WinRM transport: $WinRM (set by -WinRM for all hosts)"
+} else {
+    InfoMessage "WinRM transport: per host winrm_transport from the config file (default auto: HTTPS first, then HTTP)"
 }
 
 if ($Force) {

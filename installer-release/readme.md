@@ -91,6 +91,7 @@ call flow diagrams, see [installer-internals.md](installer-internals.md).
 | `Force` | Force reprocessing all hosts, ignore completed tracking | No | false |
 | `Log` | Optional path to a log file for full transcript of script execution | No | Default cache directory |
 | `Upgrade` | Upgrade mode - skip registration, run silent installers only | No | false |
+| `WinRM` | WinRM transport: `auto`, `https` or `http` (see [WinRM Transport](#winrm-transport)). Overrides `winrm_transport` in the config | No | config value, else `auto` |
 | `Verbose/Debug` | Enable verbose output for detailed logging | No | false |
 
 *Required unless using `-CreateConfigTemplate`
@@ -130,6 +131,9 @@ call flow diagrams, see [installer-internals.md](installer-internals.md).
 
 # Validate upgrade configuration without making changes
 .\orchestrator.ps1 -ConfigPath "config-upgrade.json" -Upgrade -DryRun
+
+# Connect to all hosts over WinRM HTTPS (5986) only
+.\orchestrator.ps1 -ConfigPath "config.json" -WinRM https
 
 # Get detailed help
 Get-Help .\orchestrator.ps1 -Full
@@ -300,6 +304,8 @@ Contains shared configuration inherited by all hosts unless overridden.
 - `host_auth`: Either `"active_directory"` or `"credentials"`
 - `host_user`/`host_pass`: Required for credential-based authentication
 - Not needed for Active Directory authentication
+- `winrm_transport` (optional): `"auto"` (default), `"https"` or `"http"`. Can be
+  set in `common` or per host. See [WinRM Transport](#winrm-transport).
 
 ### Credential Handling
 
@@ -419,6 +425,67 @@ Uses explicit username/password for each target host.
     "192.168.1.11"   // Valid
   ]
 }
+```
+
+## WinRM Transport
+
+The orchestrator runs every remote step (connectivity check, SQL validation,
+upload, installation) over PowerShell remoting (WinRM). WinRM listens on two
+ports:
+
+| Port | Transport | Listener |
+|------|-----------|----------|
+| 5985 | HTTP  | Created by `Enable-PSRemoting` (default on Windows Server) |
+| 5986 | HTTPS | Must be created with a certificate (see below) |
+
+Choose the transport with `winrm_transport` in the config (`common` or per
+host) or with `-WinRM` on the command line (overrides the config for all hosts):
+
+- `auto` (default): during the connectivity check, try HTTPS (5986) first; if
+  that fails, use HTTP (5985). If port 5986 refuses the connection or does not
+  answer within 7 seconds (no listener or blocked by a firewall), HTTP is used
+  right away. The choice is
+  made once per host and used for all later steps. The log shows one line per
+  host, for example:
+  `WinRM transport for server01: http (HTTPS (5986) failed: <error>)` or
+  `WinRM transport for server01: http (HTTPS (5986) connection refused)`.
+  An authentication error over HTTPS (wrong password, locked or disabled
+  account, access denied) fails the host without a second try over HTTP, so a
+  wrong password costs one failed logon per host, not two.
+- `https`: HTTPS only. Credential hosts forced to HTTPS are not added to
+  TrustedHosts (the WinRM client checks TrustedHosts only for HTTP).
+- `http`: HTTP only (the behaviour of versions before 0.1.18).
+
+```json
+{
+  "common": {
+    "host_auth": "active_directory",
+    "winrm_transport": "auto"
+  },
+  "hosts": [
+    "server01",
+    { "host_addr": "server02", "winrm_transport": "https" }
+  ]
+}
+```
+
+**Certificates:** over HTTPS the orchestrator skips the certificate checks (CA,
+name and revocation), so self-signed listener certificates work and IP
+addresses can be used with `credentials` authentication. The connection is
+still encrypted, and the user is still authenticated with Kerberos (Active
+Directory) or NTLM (credentials).
+
+**Upload with Active Directory authentication** copies the installers over SMB
+(`\\<host>\C$`, port 445), not WinRM, so `winrm_transport` does not change it.
+With `credentials` authentication the upload uses a WinRM session
+(`Copy-Item -ToSession`) and follows `winrm_transport`.
+
+To create an HTTPS listener with a self-signed certificate on a target host:
+
+```powershell
+$cert = New-SelfSignedCertificate -DnsName $env:COMPUTERNAME -CertStoreLocation Cert:\LocalMachine\My -NotAfter (Get-Date).AddYears(2)
+New-Item -Path WSMan:\localhost\Listener -Transport HTTPS -Address * -CertificateThumbPrint $cert.Thumbprint -Force
+New-NetFirewallRule -DisplayName "WinRM HTTPS" -Direction Inbound -Protocol TCP -LocalPort 5986 -Action Allow
 ```
 
 ## Selective Component Installation
@@ -791,6 +858,39 @@ Get-Item WSMan:\localhost\Client\TrustedHosts
 # Display hosts in TrustedHosts
 (Get-Item WSMan:\localhost\Client\TrustedHosts).Value
 ```
+
+**"The client cannot connect to the destination specified in the request"**
+- No WinRM listener answers on the port that was used. Check which listeners
+  the host has and which transport the orchestrator picked (log line
+  `WinRM transport for <host>: ...`).
+- If the host has only an HTTPS listener, use `winrm_transport` `auto` or `https`.
+```powershell
+# On the target host: list the listeners (Transport, Port, CertificateThumbprint)
+winrm enumerate winrm/config/listener
+
+# From the orchestrator machine: test each port
+Test-WSMan -ComputerName "server01"            # HTTP 5985
+Test-WSMan -ComputerName "server01" -UseSSL    # HTTPS 5986 (fails on self-signed certs; use the next line)
+$opt = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck
+Invoke-Command -ComputerName "server01" -UseSSL -SessionOption $opt -ScriptBlock { Get-Date }
+```
+
+**"The SSL connection cannot be established" (HTTPS)**
+- The certificate of the HTTPS listener has most likely expired. Skipping the
+  certificate checks does not accept an expired certificate.
+- Fix: create a new self-signed certificate and recreate the listener on the
+  target host:
+```powershell
+# On the target host: find the HTTPS listener's CertificateThumbprint, then check its expiry
+winrm enumerate winrm/config/listener
+Get-Item "Cert:\LocalMachine\My\<thumbprint>" | Select-Object Subject, NotAfter
+
+# Replace it
+$cert = New-SelfSignedCertificate -DnsName $env:COMPUTERNAME -CertStoreLocation Cert:\LocalMachine\My -NotAfter (Get-Date).AddYears(2)
+winrm delete winrm/config/Listener?Address=*+Transport=HTTPS
+New-Item -Path WSMan:\localhost\Listener -Transport HTTPS -Address * -CertificateThumbPrint $cert.Thumbprint -Force
+```
+- Or use `winrm_transport` `http` if the host has an HTTP listener.
 
 ### Validation Commands
 ```powershell

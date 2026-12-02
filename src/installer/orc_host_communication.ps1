@@ -186,21 +186,19 @@ function isHostConnectivityValid {
             }
         }
 
-        if ($HostInfo.host_auth -eq $ENUM_ACTIVE_DIRECTORY) {
-            # Use current credentials for Active Directory authentication
-            InfoMessage "Testing connectivity to $($HostInfo.host_addr) using $ENUM_ACTIVE_DIRECTORY authentication..."
-            $result = Invoke-Command -ComputerName $HostInfo.host_addr -ScriptBlock $scriptBlock -ErrorAction Stop
-        } elseif ($HostInfo.host_auth -eq $ENUM_CREDENTIALS) {
-            # Create credential object for explicit authentication
-            $credential = New-Object System.Management.Automation.PSCredential($HostInfo.host_user, $HostInfo.host_pass)
-
-            # Use session options for better compatibility
-            $sessionOption = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck
-            InfoMessage "Testing connectivity to $($HostInfo.host_addr) using $ENUM_CREDENTIALS authentication..."
-            $result = Invoke-Command -ComputerName $HostInfo.host_addr -Credential $credential -ScriptBlock $scriptBlock -SessionOption $sessionOption -ErrorAction Stop
-        } else {
+        if ($HostInfo.host_auth -ne $ENUM_ACTIVE_DIRECTORY -and $HostInfo.host_auth -ne $ENUM_CREDENTIALS) {
             return $false
         }
+        InfoMessage "Testing connectivity to $($HostInfo.host_addr) using $($HostInfo.host_auth) authentication..."
+        $winrm = ResolveWinRMTransport -HostInfo $HostInfo
+        InfoMessage "WinRM transport for $($HostInfo.host_addr): $($winrm.Transport) ($($winrm.Reason))"
+        # Authentication failed over HTTPS: do not log on again (failed logons lock accounts)
+        if ($winrm.AuthError) {
+            return $false
+        }
+        $remoteParams = NewWinRMParams -HostInfo $HostInfo -Transport $winrm.Transport
+        $result = Invoke-Command @remoteParams -ScriptBlock $scriptBlock -ErrorAction Stop
+        $HostInfo.winrm_resolved = $winrm.Transport
         InfoMessage "Successfully connected to $($HostInfo.host_addr) with result: $result"
         # Check if result indicates an error
         if ($result -and $result.ToString().StartsWith("ERROR:")) {
@@ -275,7 +273,11 @@ function EnsureHostsConnectivity {
         }
 
         try{
-            addHostsToTrustedHosts -hostEntries $credHosts
+            # The WinRM client checks TrustedHosts only for HTTP; hosts forced to HTTPS skip it
+            $httpCredHosts = @($credHosts | Where-Object { $_.winrm_transport -ne 'https' })
+            if ($httpCredHosts.Count -gt 0) {
+                addHostsToTrustedHosts -hostEntries $httpCredHosts
+            }
         } catch {
             # print exception mesage
             ErrorMessage "$_"
@@ -312,6 +314,7 @@ function testHostsConnectivityInParallel {
         function InfoMessageCJS { param($message) Write-Host "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') - Host[$env:COMPUTERNAME] - ConnJob - [INFO] $message"}
 
         # Connectivity test logic (same as isHostConnectivityValid but in job)
+        $winrm = $null
         try {
             $scriptBlock = {
                 try {
@@ -321,28 +324,37 @@ function testHostsConnectivityInParallel {
                 }
             }
 
-            if ($HostInfo.host_auth -eq $ENUM_ACTIVE_DIRECTORY) {
-                InfoMessageCJS "Testing connectivity to $($HostInfo.host_addr) using $ENUM_ACTIVE_DIRECTORY authentication..."
-                $result = Invoke-Command -ComputerName $HostInfo.host_addr -ScriptBlock $scriptBlock -ErrorAction Stop
-            } elseif ($HostInfo.host_auth -eq $ENUM_CREDENTIALS) {
-                $credential = New-Object System.Management.Automation.PSCredential($HostInfo.host_user, $HostInfo.host_pass)
-                $sessionOption = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck
-                InfoMessageCJS "Testing connectivity to $($HostInfo.host_addr) using $ENUM_CREDENTIALS authentication..."
-                $result = Invoke-Command -ComputerName $HostInfo.host_addr -Credential $credential -ScriptBlock $scriptBlock -SessionOption $sessionOption -ErrorAction Stop
-            } else {
-                return @{ Success = $false; Error = "Invalid authentication method" }
+            if ($HostInfo.host_auth -ne $ENUM_ACTIVE_DIRECTORY -and $HostInfo.host_auth -ne $ENUM_CREDENTIALS) {
+                return @{ Success = $false; Error = "Invalid authentication method"; WinRM = $null }
             }
+            InfoMessageCJS "Testing connectivity to $($HostInfo.host_addr) using $($HostInfo.host_auth) authentication..."
+
+            # auto: HTTPS first, HTTP fallback. The result is cached in host.winrm_resolved.
+            $winrm = ResolveWinRMTransport -HostInfo $HostInfo
+            # Authentication failed over HTTPS: report it, do not log on again over either
+            # transport (each failed logon counts toward the account lockout threshold)
+            if ($winrm.AuthError) {
+                return @{ Success = $false; Error = "WinRM over https (5986): authentication failed: $($winrm.AuthError)"; WinRM = $winrm }
+            }
+            $remoteParams = NewWinRMParams -HostInfo $HostInfo -Transport $winrm.Transport
+            $result = Invoke-Command @remoteParams -ScriptBlock $scriptBlock -ErrorAction Stop
 
             InfoMessageCJS "Successfully connected to $($HostInfo.host_addr) with result: $result"
 
             # Check if result indicates an error
             if ($result -and $result.ToString().StartsWith("ERROR:")) {
-                return @{ Success = $false; Error = "Remote command execution failed: $result" }
+                return @{ Success = $false; Error = "Remote command execution failed: $result"; WinRM = $winrm }
             }
 
-            return @{ Success = $true; Error = $null }
+            return @{ Success = $true; Error = $null; WinRM = $winrm }
         } catch {
-            return @{ Success = $false; Error = $_.Exception.Message }
+            $errorMsg = $_.Exception.Message
+            if ($winrm) {
+                $port = if ($winrm.Transport -eq 'https') { 5986 } else { 5985 }
+                $errorMsg = "WinRM over $($winrm.Transport) ($port): $errorMsg"
+            }
+            if ($winrm -and $winrm.HttpsError) { $errorMsg += " (HTTPS tried first: $($winrm.HttpsError))" }
+            return @{ Success = $false; Error = $errorMsg; WinRM = $winrm }
         }
     }
 
@@ -355,7 +367,11 @@ function testHostsConnectivityInParallel {
 
         if ($job.State -eq 'Completed') {
             $testResult = Receive-Job -Job $job
+            if ($testResult -and $testResult.WinRM) {
+                InfoMessage "WinRM transport for $($hostInfo.host_addr): $($testResult.WinRM.Transport) ($($testResult.WinRM.Reason))"
+            }
             if ($testResult -and $testResult.Success) {
+                $hostInfo.winrm_resolved = $testResult.WinRM.Transport
                 InfoMessage "Successfully verified connectivity to $($hostInfo.host_addr)"
             } else {
                 $errorMsg = if ($testResult.Error) { $testResult.Error } else { "Unknown connectivity error" }

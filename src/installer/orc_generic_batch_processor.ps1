@@ -48,6 +48,9 @@ function Start-BatchJobProcessor {
 
     InfoMessage "Starting $JobDescription processing for $($Items.Count) item(s) with max concurrency: $MaxConcurrency..."
 
+    # Jobs run in separate processes: give each one the WinRM helpers (NewWinRMParams, ResolveWinRMTransport)
+    $jobInitScript = GetWinRMJobInitScript
+
     # Start jobs using dynamic batch processing pattern
     $jobs = @()
     $processedCount = 0
@@ -80,7 +83,7 @@ function Start-BatchJobProcessor {
 
         # Start new job when slot is available
         DebugMessage "Starting $JobDescription job for item: $($item | ConvertTo-Json -Compress)"
-        $job = Start-Job -ScriptBlock $JobScriptBlock -ArgumentList $item
+        $job = Start-Job -InitializationScript $jobInitScript -ScriptBlock $JobScriptBlock -ArgumentList $item
         $startedCount++
 
         $jobs += @{

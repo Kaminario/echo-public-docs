@@ -40,30 +40,16 @@ function TestSQLConnectionRemote {
     }
 
     try {
-        # Use the same authentication method already validated by EnsureHostsConnectivity
-        if ($HostInfo.host_auth -eq $ENUM_ACTIVE_DIRECTORY) {
-            # Use current domain credentials (Kerberos)
-            $result = Invoke-Command -ComputerName $HostInfo.host_addr `
-                                     -ScriptBlock $scriptBlock `
-                                     -ArgumentList $ConnectionString `
-                                     -ErrorAction Stop
-        }
-        elseif ($HostInfo.host_auth -eq $ENUM_CREDENTIALS) {
-            # Use explicit credentials
-            $credential = New-Object System.Management.Automation.PSCredential($HostInfo.host_user, $HostInfo.host_pass)
-            $sessionOption = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck
-
-            $result = Invoke-Command -ComputerName $HostInfo.host_addr `
-                                     -Credential $credential `
-                                     -SessionOption $sessionOption `
-                                     -ScriptBlock $scriptBlock `
-                                     -ArgumentList $ConnectionString `
-                                     -ErrorAction Stop
-        }
-        else {
+        # Use the same authentication method and WinRM transport already validated by EnsureHostsConnectivity
+        if ($HostInfo.host_auth -ne $ENUM_ACTIVE_DIRECTORY -and $HostInfo.host_auth -ne $ENUM_CREDENTIALS) {
             ErrorMessage "Invalid host_auth value for $($HostInfo.host_addr): $($HostInfo.host_auth)"
             return $false
         }
+        $remoteParams = NewWinRMParams -HostInfo $HostInfo
+        $result = Invoke-Command @remoteParams `
+                                 -ScriptBlock $scriptBlock `
+                                 -ArgumentList $ConnectionString `
+                                 -ErrorAction Stop
 
         if ($result.Success) {
             InfoMessage "SQL credential validation successful for $($HostInfo.host_addr)"
@@ -199,26 +185,14 @@ function TestSQLCredentialsInParallel {
             InfoMessageSQL "Testing SQL credentials for host $($HostInfo.host_addr)..."
 
             # Execute remote test
-            $result = $null
-            if ($HostInfo.host_auth -eq $ENUM_ACTIVE_DIRECTORY) {
-                $result = Invoke-Command -ComputerName $HostInfo.host_addr `
-                                         -ScriptBlock $remoteTestScript `
-                                         -ArgumentList $HostInfo.sql_connection_string, $GetMSSQLHostPortsScript `
-                                         -ErrorAction Stop
-            }
-            elseif ($HostInfo.host_auth -eq $ENUM_CREDENTIALS) {
-                $credential = New-Object System.Management.Automation.PSCredential($HostInfo.host_user, $HostInfo.host_pass)
-                $sessionOption = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck
-                $result = Invoke-Command -ComputerName $HostInfo.host_addr `
-                                         -Credential $credential `
-                                         -SessionOption $sessionOption `
-                                         -ScriptBlock $remoteTestScript `
-                                         -ArgumentList $HostInfo.sql_connection_string, $GetMSSQLHostPortsScript `
-                                         -ErrorAction Stop
-            }
-            else {
+            if ($HostInfo.host_auth -ne $ENUM_ACTIVE_DIRECTORY -and $HostInfo.host_auth -ne $ENUM_CREDENTIALS) {
                 return @{ Success = $false; Error = "Invalid host_auth value"; ErrorType = 'connection_error' }
             }
+            $remoteParams = NewWinRMParams -HostInfo $HostInfo
+            $result = Invoke-Command @remoteParams `
+                                     -ScriptBlock $remoteTestScript `
+                                     -ArgumentList $HostInfo.sql_connection_string, $GetMSSQLHostPortsScript `
+                                     -ErrorAction Stop
 
             if ($result.Success) {
                 InfoMessageSQL "SQL validation successful for $($HostInfo.host_addr)"
