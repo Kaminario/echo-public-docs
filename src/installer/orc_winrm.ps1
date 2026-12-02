@@ -100,7 +100,8 @@ function ResolveWinRMTransport {
     }
 
     # 1. Port check. Only a definite "no HTTPS here" skips the WinRM probe:
-    #    - connection refused (RST): nothing listens on 5986 -> HTTP at once;
+    #    - connection refused (RST) or host/network unreachable (ICMP): nothing to reach
+    #      on 5986 -> HTTP at once;
     #    - no answer within PortTimeoutMs: a firewall drops the packets -> HTTP, without
     #      waiting the full WinRM timeout. 7 s leaves room for one lost SYN (Windows
     #      retransmits after 3 s), so a slow HTTPS-only host is not sent to HTTP;
@@ -120,15 +121,25 @@ function ResolveWinRMTransport {
     } catch {
         $socketError = $_.Exception.InnerException
         if (-not ($socketError -is [System.Net.Sockets.SocketException])) { $socketError = $_.Exception }
-        if ($socketError -is [System.Net.Sockets.SocketException] -and
-            $socketError.SocketErrorCode -eq [System.Net.Sockets.SocketError]::ConnectionRefused) {
-            $portState = 'refused'
+        # Refused, or rejected/unroutable on the way (ICMP unreachable): no HTTPS to wait for
+        $noHttps = @(
+            [System.Net.Sockets.SocketError]::ConnectionRefused,
+            [System.Net.Sockets.SocketError]::HostUnreachable,
+            [System.Net.Sockets.SocketError]::NetworkUnreachable,
+            [System.Net.Sockets.SocketError]::TimedOut
+        )
+        if ($socketError -is [System.Net.Sockets.SocketException] -and $noHttps -contains $socketError.SocketErrorCode) {
+            $portState = "$($socketError.SocketErrorCode)"
         }
     } finally {
         if ($tcp) { $tcp.Close() }
     }
-    if ($portState -eq 'refused' -or $portState -eq 'timeout') {
-        $httpsError = if ($portState -eq 'refused') { 'HTTPS (5986) connection refused' } else { "HTTPS (5986) no answer within $([int]($PortTimeoutMs / 1000)) s" }
+    if ($portState -ne 'open' -and $portState -ne 'unknown') {
+        $httpsError = switch ($portState) {
+            'ConnectionRefused' { 'HTTPS (5986) connection refused' }
+            'timeout'           { "HTTPS (5986) no answer within $PortTimeoutMs ms" }
+            default             { "HTTPS (5986) not reachable: $portState" }
+        }
         return @{ Transport = 'http'; Reason = $httpsError; HttpsError = $httpsError; AuthError = $null }
     }
 
@@ -138,7 +149,7 @@ function ResolveWinRMTransport {
         Invoke-Command @probe -ScriptBlock { 1 } -ErrorAction Stop | Out-Null
         return @{ Transport = 'https'; Reason = 'HTTPS (5986) connected'; HttpsError = $null; AuthError = $null }
     } catch {
-        $httpsError = ("$($_.Exception.Message)" -split "`r?`n")[0].Trim()
+        $httpsError = ("$($_.Exception.Message)" -split "`r?`n")[0].Trim().TrimEnd('.')
         # Win32 codes: 5 access denied, 1326 logon failure, 1327 account restriction,
         # 1329 logon hours, 1330 password expired, 1331 account disabled, 1909 locked out
         $authCodes = @(5, 1326, 1327, 1329, 1330, 1331, 1909)
@@ -147,7 +158,8 @@ function ResolveWinRMTransport {
             'unknown user name|bad password|account .*(locked|disabled|expired)|password .*expired|' +
             'credentials .*(rejected|invalid)'
         if (($errorCode -is [int] -and $authCodes -contains $errorCode) -or $httpsError -match $authPattern) {
-            return @{ Transport = 'https'; Reason = "HTTPS (5986) authentication failed, not retried over HTTP: $httpsError. If the credentials work over HTTP, set winrm_transport to http"; HttpsError = $httpsError; AuthError = $httpsError }
+            $authError = "$httpsError. Not retried over HTTP; if the credentials work over HTTP, set winrm_transport to http"
+            return @{ Transport = 'https'; Reason = "HTTPS (5986) authentication failed: $authError"; HttpsError = $httpsError; AuthError = $authError }
         }
         return @{ Transport = 'http'; Reason = "HTTPS (5986) failed: $httpsError"; HttpsError = $httpsError; AuthError = $null }
     }

@@ -304,9 +304,16 @@ function ReadConfigFile {
         Exit 1
     }
     try {
-        $config = Get-Content -Path $ConfigFile | ConvertFrom-Json
+        $configText = Get-Content -Path $ConfigFile -Raw -ErrorAction Stop
     } catch {
-        ErrorMessage "Configuration file '$ConfigFile' is not valid JSON: $($_.Exception.Message)"
+        ErrorMessage "Cannot read configuration file '$ConfigFile': $($_.Exception.Message)"
+        return $null
+    }
+    try {
+        $config = $configText | ConvertFrom-Json
+    } catch {
+        # Not the exception text: Windows PowerShell 5.1 puts the whole JSON (with passwords) in it
+        ErrorMessage "Configuration file '$ConfigFile' is not valid JSON. Check commas, quotes and braces."
         return $null
     }
 
