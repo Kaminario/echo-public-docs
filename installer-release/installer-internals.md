@@ -198,7 +198,7 @@ flowchart TD
 - **SQL Server** — Agent's backing database, validated remotely with the
   supplied SQL credentials.
 - **Google Cloud Storage** — Hosts the installer binaries
-  `silk-agent-installer-v1.1.22.exe` and `svss-2.0.20.exe` (URLs in
+  `silk-agent-installer-v1.1.23.exe` and `svss-2.0.20.exe` (URLs in
   `orc_component_versions`).
 
 ### Components installed on each host
