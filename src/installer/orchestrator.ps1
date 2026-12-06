@@ -357,6 +357,11 @@ function MainOrchestrator {
         return
     }
 
+    # A gMSA service account needs an agent installer that supports it; check before touching any host
+    if (-not $Upgrade.IsPresent -and -not (TestAgentInstallerFeatures -Config $config -AgentInstallerPath $localInstallerPaths['agent'])) {
+        return
+    }
+
     $failedHosts = EnsureHostsConnectivity -hostEntries $config.hosts
 
     if ($failedHosts.Count -eq 0) {

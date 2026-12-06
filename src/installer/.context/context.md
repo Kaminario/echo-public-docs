@@ -33,13 +33,17 @@
 - `EnsureLocalInstallers`: Downloads/locates installer files locally
 - `downloadInstaller`: Downloads files with caching support
 - `UploadInstallersToHosts`: Uploads installers in parallel batches
+- `GetAgentInstallerFeatures`: Reads `features: ...` from the agent installer's version info (Comments)
+- `TestAgentInstallerFeatures`: Stops before any host is touched if a gMSA is configured and the agent installer lacks `gmsa`
 - `processUploadJobResult`: Processes upload results, updates host objects
 
 ### **orc_config.ps1** - Configuration Processing
 - `GenerateConfigTemplate`: Interactive configuration template creation
 - `constructHosts`: Merges common config with individual host entries
 - `ReadConfigFile`: Validates and parses JSON configuration
+- `testSqlAuthSettings`: Checks `sql_auth`; for `integrated`, `service_user` must be `DOMAIN\user`
 - `ensureInstallerDefault`: Sets default installer URLs
+- `IsGmsaAccount`: True when a service account name ends in `$` (gMSA)
 
 ### **orc_logging.ps1** - Centralized Logging
 - `LogTimeStamp`: Formatted timestamp generation
@@ -55,7 +59,9 @@
 - `GetSDPInfo`: Retrieves SDP information
 
 ### **orc_mssql.ps1** - SQL Server Integration
-- `UpdateHostSqlConnectionString`: Creates SQL connection strings
+- `UpdateHostSqlConnectionString`: Creates SQL connection strings (SQL login, or `Integrated Security=true` for `sql_auth` integrated)
+- `UpdateHostServiceCredentials`: Sets `service_credential` for integrated security hosts; asks for a missing `service_pass`
+- `ValidateHostSQLCredentials`: Tests the SQL login on each host; skips integrated security hosts
 
 ### **orc_web_client.ps1** - HTTP Client
 - `CallSelfCertEndpoint`, `CallSDPApi`, `CallFlexApi`: REST API calls

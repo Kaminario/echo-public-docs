@@ -78,6 +78,10 @@ function StartBatchInstallation {
             DebugMessageIJS "Using Flex IP: $($hostInfo.flex_host_ip)"
             DebugMessageIJS "Using Flex Token: [REDACTED]"
             DebugMessageIJS "Using SQL Connection String: [REDACTED]"
+            DebugMessageIJS "Using SQL authentication: $($hostInfo.sql_auth)"
+            if ($hostInfo.service_credential) {
+                DebugMessageIJS "Using service account: $($hostInfo.service_credential.UserName)"
+            }
             DebugMessageIJS "Using agent path: $agentPath"
             DebugMessageIJS "Using VSS path: $vssPath"
             DebugMessageIJS "Using SDP ID: $($hostInfo.sdp_id)"
@@ -130,6 +134,9 @@ function StartBatchInstallation {
                 flex_host_ip = $hostInfo.flex_host_ip
                 flex_access_token = $hostInfo.flex_access_token
                 sql_connection_string = $hostInfo.sql_connection_string
+                sql_auth = $hostInfo.sql_auth
+                service_user = if ($hostInfo.service_credential) { $hostInfo.service_credential.UserName } else { $null }
+                service_password = if ($hostInfo.service_credential) { $hostInfo.service_credential.GetNetworkCredential().Password } else { $null }
                 agent_path = $agentPath
                 vss_path = $vssPath
                 sdp_id = $hostInfo.sdp_id
@@ -159,6 +166,13 @@ function StartBatchInstallation {
                 # Validate required fields based on what's being installed
                 if ($hostInfo.install_agent) {
                     $agentFields = @('flex_host_ip', 'flex_access_token', 'sql_connection_string', 'agent_path')
+                    if ($hostInfo.sql_auth -eq 'integrated') {
+                        $agentFields += 'service_user'
+                        # a gMSA (name ends in $) has no password
+                        if (-not "$($installConfig['service_user'])".EndsWith('$')) {
+                            $agentFields += 'service_password'
+                        }
+                    }
                     foreach ($field in $agentFields) {
                         if ($null -eq $installConfig[$field] -or $installConfig[$field] -eq '') {
                             ErrorMessageIJS "Required field for agent installation '$field' is null or empty"

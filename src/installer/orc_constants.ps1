@@ -5,6 +5,12 @@ Set-Variable -Name MessageCurrentObject -Value "Silk Echo Installer" -Option All
 Set-Variable -Name ENUM_ACTIVE_DIRECTORY -Value "active_directory" -Option AllScope -Scope Script
 Set-Variable -Name ENUM_CREDENTIALS -Value "credentials" -Option AllScope -Scope Script
 
+# sql_auth: how the agent connects to SQL Server
+# sql = SQL login (sql_user / sql_pass); integrated = Windows integrated security,
+# the agent service runs as service_user (DOMAIN\user)
+Set-Variable -Name ENUM_SQL_AUTH_SQL -Value "sql" -Option AllScope -Scope Script
+Set-Variable -Name ENUM_SQL_AUTH_INTEGRATED -Value "integrated" -Option AllScope -Scope Script
+
 # Component versions and installer URLs
 . ./orc_component_versions.ps1
 

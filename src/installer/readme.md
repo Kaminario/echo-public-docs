@@ -365,10 +365,44 @@ don't call `Invoke-Command -ComputerName` / `New-PSSession` directly.
 }
 ```
 
-**Database Authentication Modes:**
-- **SQL Authentication**: Username/password credentials (shown above)
-- **Integrated Authentication**: Uses Windows Authentication when sql_user/sql_pass not provided
-- **Mixed Mode**: Supports both authentication types based on configuration presence
+**Database Authentication Modes** (`sql_auth`, per host or in `common`):
+- **`sql`** (default): SQL login, `sql_user` / `sql_pass` (shown above). Missing
+  credentials are asked for, and the login is tested on each host before install.
+- **`integrated`**: Windows integrated security. The agent service runs as
+  `service_user` and connects with `Integrated Security=true`; no SQL login is used.
+
+```json
+{
+  "common": {
+    "sql_auth": "integrated",
+    "service_user": "QALAB\\silk",   // DOMAIN\user only; a UPN (user@domain) is refused
+    "service_pass": "password"        // optional: asked for once per account when missing
+  },                                  // gMSA: "service_user": "QALAB\\silk-gmsa$", no service_pass
+  "hosts": ["host1", { "host_addr": "host2", "sql_server": "host2,1500" }]
+}
+```
+
+Integrated security notes:
+- Prepare the account on every host first: member of the local Administrators group,
+  the "Log on as a service" right, and a SQL Server login (`CREATE LOGIN [DOMAIN\user]
+  FROM WINDOWS`) with the agent permissions. The orchestrator checks none of this, and
+  neither does the agent installer (v1.1.23) except the password.
+- No SQL connection test runs before install, also not in `-DryRun`: over WinRM it
+  would test the WinRM account, not the service account. Without `sql_server` the first
+  endpoint found on the host is used (localhost first).
+- After install the orchestrator waits up to 30 s for the `Silk-Agent` service to run
+  (in both modes); a service that does not start fails the host.
+- A password with both `'` and `` ` `` cannot be passed to the agent installer.
+- **gMSA** (group managed service account): `service_user` ends in `$`
+  (`DOMAIN\name$`), no `service_pass` (none is asked for). Windows rotates the
+  password. Needs an agent installer that declares the `gmsa` feature in its version
+  info (`(Get-Item <installer>).VersionInfo.Comments` = `features: ..., gmsa`); with an
+  older installer the orchestrator stops before touching any host. Prepare on each
+  host: `Install-ADServiceAccount` / `Test-ADServiceAccount` = True, local
+  Administrators, SQL login `[DOMAIN\name$] FROM WINDOWS`. The installer grants
+  "Log on as a service" to the gMSA.
+- When the account's password changes, update the service (`silk-agent.exe install
+  -user=DOMAIN\user -password=<new>`); otherwise the agent fails at its next start.
 
 ### Selective Installation Usage Examples
 
@@ -560,9 +594,12 @@ Get-Help .\orchestrator.ps1 -Full
 | `host_user` | String | Username (if credentials auth) | Conditional |
 | `host_pass` | String | Password (if credentials auth) | Conditional |
 | `winrm_transport` | String | `"auto"` (HTTPS 5986 first, HTTP 5985 fallback), `"https"` or `"http"` | No (default `auto`) |
-| `sql_user` | String | SQL Server username | Yes |
-| `sql_pass` | String | SQL Server password | Yes |
+| `sql_auth` | String | `"sql"` (SQL login) or `"integrated"` (Windows integrated security) | No (default `sql`) |
+| `sql_user` | String | SQL Server username | With `sql` (asked for when missing) |
+| `sql_pass` | String | SQL Server password | With `sql` (asked for when missing) |
 | `sql_server` | String | Database server instance in "host,port" format (bypasses endpoint discovery) | No |
+| `service_user` | String | Account the agent service runs as, `DOMAIN\user` | With `integrated` |
+| `service_pass` | String | Password of `service_user` | With `integrated`, not for a gMSA (asked for when missing) |
 | `flex_host_ip` | String | Flex management server IP | Yes |
 | `flex_user` | String | Flex username | Yes |
 | `flex_pass` | String | Flex password | Yes |
