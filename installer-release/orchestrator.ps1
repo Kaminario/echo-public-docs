@@ -2091,20 +2091,28 @@ function TestAgentInstallerFeatures {
     .DESCRIPTION
         A gMSA service account (service_user ending in $) needs an installer with the "gmsa" feature.
         A SQL login or a domain user with a password works with every installer.
+        Also sets agent_local_system on each host: true for SQL login hosts when the installer has
+        the "local-system" feature, so /LocalSystem moves a host that ran as a user or gMSA back
+        to Local System. Older installers keep the existing service account.
     #>
     param (
         [Parameter(Mandatory=$true)]
         [PSCustomObject]$Config,
         [string]$AgentInstallerPath
     )
+    $features = GetAgentInstallerFeatures -InstallerPath $AgentInstallerPath
+    InfoMessage "Agent installer features: $(if ($features) { $features -join ', ' } else { 'none declared' })"
+    $hasLocalSystem = $features -contains 'local-system'
+    foreach ($hostInfo in @($Config.hosts)) {
+        $isSqlLogin = $hostInfo.sql_auth -ne $ENUM_SQL_AUTH_INTEGRATED
+        Add-Member -InputObject $hostInfo -MemberType NoteProperty -Name 'agent_local_system' -Value ($hasLocalSystem -and $isSqlLogin) -Force
+    }
     $gmsaHosts = @($Config.hosts | Where-Object {
         $_.install_agent -and $_.sql_auth -eq $ENUM_SQL_AUTH_INTEGRATED -and (IsGmsaAccount -UserName $_.service_user)
     })
     if ($gmsaHosts.Count -eq 0) {
         return $true
     }
-    $features = GetAgentInstallerFeatures -InstallerPath $AgentInstallerPath
-    InfoMessage "Agent installer features: $(if ($features) { $features -join ', ' } else { 'none declared' })"
     if ($features -contains 'gmsa') {
         return $true
     }
@@ -2602,6 +2610,7 @@ function StartBatchInstallation {
                 install_agent = $hostInfo.install_agent
                 install_vss = $hostInfo.install_vss
                 upgrade_mode = $hostInfo.upgrade_mode
+                agent_local_system = [bool]$hostInfo.agent_local_system
             }
             # Skip validation in upgrade mode - only installer paths are needed
             if ($hostInfo.upgrade_mode) {
@@ -4047,6 +4056,7 @@ $DBConnectionString = $Config.sql_connection_string
 $SqlAuth = if ($Config.sql_auth) { "$($Config.sql_auth)" } else { "sql" }
 $ServiceUser = $Config.service_user
 $ServicePassword = $Config.service_password
+$AgentLocalSystem = [bool]$Config.agent_local_system
 $SilkAgentPath = $Config.agent_path
 $SilkVSSPath = $Config.vss_path
 $SDPId = $Config.sdp_id
@@ -4790,7 +4800,8 @@ function InstallSilkNodeAgent {
         [string]$MountPointsDirectory,
         [string]$InstallDir,
         [string]$ServiceUser = "",
-        [string]$ServicePassword = ""
+        [string]$ServicePassword = "",
+        [bool]$LocalSystem = $false
     )
     InfoMessage "InstallSilkNodeAgent: executable $InstallerFilePath"
     # execute InstallerFilePath
@@ -4834,6 +4845,10 @@ function InstallSilkNodeAgent {
             "/ServiceUser='$ServiceUser'",
             "/ServicePassword=$quotedPassword"
         )
+    } elseif ($LocalSystem) {
+        # SQL login: run the service as Local System, also when it ran as a user or gMSA before
+        InfoMessage "Agent service account: Local System"
+        $arguments += '/LocalSystem'
     }
     DebugMessage "Arguments array: $($arguments -join ' ')"
     # Run installation with timeout
@@ -5107,7 +5122,8 @@ function setup_agent {
                                         -MountPointsDirectory $MountPointsDirectory `
                                         -InstallDir $DirectoryToInstall `
                                         -ServiceUser $(if ($SqlAuth -eq "integrated") { $ServiceUser } else { "" }) `
-                                        -ServicePassword $(if ($SqlAuth -eq "integrated") { $ServicePassword } else { "" })
+                                        -ServicePassword $(if ($SqlAuth -eq "integrated") { $ServicePassword } else { "" }) `
+                                        -LocalSystem ($SqlAuth -ne "integrated" -and $AgentLocalSystem)
     # Print installation log immediately after installation attempt
     PrintAgentInstallationLog
     if (-not $installResult.Success) {

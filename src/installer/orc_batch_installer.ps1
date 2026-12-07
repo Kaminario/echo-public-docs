@@ -149,6 +149,7 @@ function StartBatchInstallation {
                 install_agent = $hostInfo.install_agent
                 install_vss = $hostInfo.install_vss
                 upgrade_mode = $hostInfo.upgrade_mode
+                agent_local_system = [bool]$hostInfo.agent_local_system
             }
 
             # Skip validation in upgrade mode - only installer paths are needed

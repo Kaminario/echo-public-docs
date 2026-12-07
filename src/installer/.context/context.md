@@ -34,7 +34,7 @@
 - `downloadInstaller`: Downloads files with caching support
 - `UploadInstallersToHosts`: Uploads installers in parallel batches
 - `GetAgentInstallerFeatures`: Reads `features: ...` from the agent installer's version info (Comments)
-- `TestAgentInstallerFeatures`: Stops before any host is touched if a gMSA is configured and the agent installer lacks `gmsa`
+- `TestAgentInstallerFeatures`: Stops before any host is touched if a gMSA is configured and the agent installer lacks `gmsa`; sets `agent_local_system` on `sql` hosts when the installer has `local-system` (the host script then passes `/LocalSystem`)
 - `processUploadJobResult`: Processes upload results, updates host objects
 
 ### **orc_config.ps1** - Configuration Processing

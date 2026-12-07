@@ -95,6 +95,7 @@ $DBConnectionString = $Config.sql_connection_string
 $SqlAuth = if ($Config.sql_auth) { "$($Config.sql_auth)" } else { "sql" }
 $ServiceUser = $Config.service_user
 $ServicePassword = $Config.service_password
+$AgentLocalSystem = [bool]$Config.agent_local_system
 $SilkAgentPath = $Config.agent_path
 $SilkVSSPath = $Config.vss_path
 $SDPId = $Config.sdp_id
@@ -607,7 +608,8 @@ function InstallSilkNodeAgent {
         [string]$MountPointsDirectory,
         [string]$InstallDir,
         [string]$ServiceUser = "",
-        [string]$ServicePassword = ""
+        [string]$ServicePassword = "",
+        [bool]$LocalSystem = $false
     )
     InfoMessage "InstallSilkNodeAgent: executable $InstallerFilePath"
     # execute InstallerFilePath
@@ -653,6 +655,10 @@ function InstallSilkNodeAgent {
             "/ServiceUser='$ServiceUser'",
             "/ServicePassword=$quotedPassword"
         )
+    } elseif ($LocalSystem) {
+        # SQL login: run the service as Local System, also when it ran as a user or gMSA before
+        InfoMessage "Agent service account: Local System"
+        $arguments += '/LocalSystem'
     }
     DebugMessage "Arguments array: $($arguments -join ' ')"
 
@@ -960,7 +966,8 @@ function setup_agent {
                                         -MountPointsDirectory $MountPointsDirectory `
                                         -InstallDir $DirectoryToInstall `
                                         -ServiceUser $(if ($SqlAuth -eq "integrated") { $ServiceUser } else { "" }) `
-                                        -ServicePassword $(if ($SqlAuth -eq "integrated") { $ServicePassword } else { "" })
+                                        -ServicePassword $(if ($SqlAuth -eq "integrated") { $ServicePassword } else { "" }) `
+                                        -LocalSystem ($SqlAuth -ne "integrated" -and $AgentLocalSystem)
 
     # Print installation log immediately after installation attempt
     PrintAgentInstallationLog

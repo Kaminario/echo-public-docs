@@ -28,20 +28,28 @@ function TestAgentInstallerFeatures {
     .DESCRIPTION
         A gMSA service account (service_user ending in $) needs an installer with the "gmsa" feature.
         A SQL login or a domain user with a password works with every installer.
+        Also sets agent_local_system on each host: true for SQL login hosts when the installer has
+        the "local-system" feature, so /LocalSystem moves a host that ran as a user or gMSA back
+        to Local System. Older installers keep the existing service account.
     #>
     param (
         [Parameter(Mandatory=$true)]
         [PSCustomObject]$Config,
         [string]$AgentInstallerPath
     )
+    $features = GetAgentInstallerFeatures -InstallerPath $AgentInstallerPath
+    InfoMessage "Agent installer features: $(if ($features) { $features -join ', ' } else { 'none declared' })"
+    $hasLocalSystem = $features -contains 'local-system'
+    foreach ($hostInfo in @($Config.hosts)) {
+        $isSqlLogin = $hostInfo.sql_auth -ne $ENUM_SQL_AUTH_INTEGRATED
+        Add-Member -InputObject $hostInfo -MemberType NoteProperty -Name 'agent_local_system' -Value ($hasLocalSystem -and $isSqlLogin) -Force
+    }
     $gmsaHosts = @($Config.hosts | Where-Object {
         $_.install_agent -and $_.sql_auth -eq $ENUM_SQL_AUTH_INTEGRATED -and (IsGmsaAccount -UserName $_.service_user)
     })
     if ($gmsaHosts.Count -eq 0) {
         return $true
     }
-    $features = GetAgentInstallerFeatures -InstallerPath $AgentInstallerPath
-    InfoMessage "Agent installer features: $(if ($features) { $features -join ', ' } else { 'none declared' })"
     if ($features -contains 'gmsa') {
         return $true
     }

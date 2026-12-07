@@ -407,11 +407,13 @@ Integrated security notes:
   "Log on as a service" to the gMSA.
 - When the account's password changes, update the service (`silk-agent.exe install
   -user=DOMAIN\user -password=<new>`); otherwise the agent fails at its next start.
-- Switching a host back to `sql` does not change the service account. Without
-  integrated security the installer leaves the service logon alone, so the agent keeps
-  running as `service_user` and logs in to SQL with `sql_user`. To run it as LocalSystem
-  again, run `sc.exe config Silk-Agent obj= LocalSystem` on the host and restart the
-  service, or uninstall the agent before you install it.
+- Switching a host back to `sql`: with an agent installer that declares `local-system`
+  in its version info, the orchestrator passes `/LocalSystem` for every `sql` host, so
+  the service runs as Local System again. Older installers leave the service logon
+  alone: the agent keeps running as `service_user` and logs in to SQL with `sql_user`.
+  Then run `sc.exe config Silk-Agent obj= LocalSystem` on the host and restart the
+  service, or uninstall the agent before you install it. `-Upgrade` never changes the
+  service account.
 
 ### Selective Installation Usage Examples
 
