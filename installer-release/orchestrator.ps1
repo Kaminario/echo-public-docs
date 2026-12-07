@@ -4757,6 +4757,29 @@ function WaitAgentServiceRunning {
     return $message
 }
 #endregion WaitAgentServiceRunning
+#region GetAgentInstallerRefusal
+function GetAgentInstallerRefusal {
+    # Message for a non-zero agent installer exit code, with the "error:" lines of its install.log.
+    # Exit code 2: the installer refused (bad account form, wrong password, no logon right,
+    # SQL connection failed, gMSA not usable on this host) and left the service unchanged.
+    param (
+        [Parameter(Mandatory=$false)]
+        $ExitCode
+    )
+    $reasons = @()
+    if (Test-Path -Path $AgentInstallationLogPath) {
+        $reasons = @(Get-Content -Path $AgentInstallationLogPath |
+            Where-Object { $_ -match '(?i)\berror:' } |
+            ForEach-Object { $_.Trim() } |
+            Select-Object -Last 5)
+    }
+    $what = if ("$ExitCode" -eq "2") { "the agent installer refused the installation (exit code 2)" } else { "the agent installer failed with exit code $ExitCode" }
+    if ($reasons.Count -gt 0) {
+        return "Silk Node Agent: $what. $($reasons -join ' | ')"
+    }
+    return "Silk Node Agent: $what. See $AgentInstallationLogPath"
+}
+#endregion GetAgentInstallerRefusal
 #region InstallSilkNodeAgent
 function InstallSilkNodeAgent {
     param (
@@ -4828,6 +4851,7 @@ function InstallSilkNodeAgent {
             Message = switch ($installResult.Reason) {
                 "Timeout" { "Silk Node Agent installation timed out after $($installResult.TimeoutSeconds) seconds" }
                 "Error" { "Silk Node Agent installation failed with error: $($installResult.ErrorMessage)" }
+                "Completed" { GetAgentInstallerRefusal -ExitCode $installResult.ExitCode }
                 default { "Silk Node Agent installation failed" }
             }
         }
