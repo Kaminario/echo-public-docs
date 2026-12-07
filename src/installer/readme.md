@@ -398,7 +398,9 @@ Integrated security notes:
   (in both modes); a service that does not start fails the host.
 - A password with both `'` and `` ` `` cannot be passed to the agent installer.
 - **gMSA** (group managed service account): `service_user` ends in `$`
-  (`DOMAIN\name$`), no `service_pass` (none is asked for). Windows rotates the
+  (`DOMAIN\name$`, the recommended form; the orchestrator refuses `name$@dns.domain`,
+  which also locks the Log On tab in services.msc), no `service_pass` (none is asked
+  for). Windows rotates the
   password. Needs an agent installer that declares the `gmsa` feature in its version
   info (`(Get-Item <installer>).VersionInfo.Comments` = `features: ..., gmsa`); with an
   older installer the orchestrator stops before touching any host. Prepare on each
