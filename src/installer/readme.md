@@ -385,8 +385,12 @@ don't call `Invoke-Command -ComputerName` / `New-PSSession` directly.
 Integrated security notes:
 - Prepare the account on every host first: member of the local Administrators group,
   the "Log on as a service" right, and a SQL Server login (`CREATE LOGIN [DOMAIN\user]
-  FROM WINDOWS`) with the agent permissions. The orchestrator checks none of this, and
-  neither does the agent installer (v1.1.23) except the password.
+  FROM WINDOWS`) with the agent permissions. The orchestrator checks none of this. The
+  GA agent installer v1.1.23 checks only the password. Installers that declare
+  `integrated-security` in their version info also check the account form, the
+  logon right and the SQL connection. When a check fails they refuse with exit code 2
+  and leave the service unchanged. The orchestrator then fails the host and shows the
+  `error:` lines of the installer's `install.log`.
 - No SQL connection test runs before install, also not in `-DryRun`: over WinRM it
   would test the WinRM account, not the service account. Without `sql_server` the first
   endpoint found on the host is used (localhost first).
@@ -403,6 +407,11 @@ Integrated security notes:
   "Log on as a service" to the gMSA.
 - When the account's password changes, update the service (`silk-agent.exe install
   -user=DOMAIN\user -password=<new>`); otherwise the agent fails at its next start.
+- Switching a host back to `sql` does not change the service account. Without
+  integrated security the installer leaves the service logon alone, so the agent keeps
+  running as `service_user` and logs in to SQL with `sql_user`. To run it as LocalSystem
+  again, run `sc.exe config Silk-Agent obj= LocalSystem` on the host and restart the
+  service, or uninstall the agent before you install it.
 
 ### Selective Installation Usage Examples
 
