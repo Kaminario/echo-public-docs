@@ -4240,7 +4240,7 @@ function MainOrchestrator {
         # Only process hosts without issues for installation
         $hostsWithoutIssues = @($config.hosts | Where-Object { $_.issues.Count -eq 0 })
         if ($hostsWithoutIssues.Count -eq 0) {
-            ErrorMessage "No valid hosts remaining after connectivity validation. Cannot proceed."
+            ErrorMessage "No host left to install: all $($config.hosts.Count) host(s) were NOT installed, they were left out before the install (see HOSTS WITH ISSUES): $(($config.hosts | ForEach-Object { $_.host_addr }) -join ', ')"
             return
         }
     }
