@@ -301,7 +301,7 @@ function IsGmsaAccount {
 
 function testSqlAuthSettings {
     # Checks sql_auth and, for integrated security, the service account name.
-    # Only the DOMAIN\user form is accepted: agent installers up to v1.1.23 handle no other form.
+    # Only the DOMAIN\user form is accepted: GA agent installers (v1.1.23 and older) handle no other form.
     # A gMSA is DOMAIN\name$ (needs an agent installer with the "gmsa" feature, see TestAgentInstallerFeatures).
     param (
         [Parameter(Mandatory=$true)]

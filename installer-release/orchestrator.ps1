@@ -1177,7 +1177,7 @@ function IsGmsaAccount {
 }
 function testSqlAuthSettings {
     # Checks sql_auth and, for integrated security, the service account name.
-    # Only the DOMAIN\user form is accepted: agent installers up to v1.1.23 handle no other form.
+    # Only the DOMAIN\user form is accepted: GA agent installers (v1.1.23 and older) handle no other form.
     # A gMSA is DOMAIN\name$ (needs an agent installer with the "gmsa" feature, see TestAgentInstallerFeatures).
     param (
         [Parameter(Mandatory=$true)]
@@ -1993,15 +1993,15 @@ function SidName($sid) {
     try { return (New-Object System.Security.Principal.SecurityIdentifier($sid)).Translate([System.Security.Principal.NTAccount]).Value } catch { return $sid }
 }
 try {
-    # 1. the account and the groups it is in (S4U logon: the host asks the domain, no delegation needed)
+    # 1. the account and the groups it is in (Authz; over WinRM the domain usually refuses it: then only the account itself is checked)
     try {
         $accountSid = (New-Object System.Security.Principal.NTAccount($ServiceUser)).Translate([System.Security.Principal.SecurityIdentifier]).Value
     } catch {
         $result.Message = "cannot resolve $ServiceUser on this host: $($_.Exception.Message)"
         return $result
     }
-    # groups Windows would put in the account's logon token (Authz, as the agent installer does):
-    # no password, no logon, no delegation needed
+    # groups Windows would put in the account's logon token (Authz, as the agent installer does); this works
+    # where the session can ask the domain (locally, ssh), usually not over WinRM (no credentials to pass on)
     $authzSource = @'
 using System;
 using System.Collections.Generic;
@@ -2501,11 +2501,10 @@ function GetSDPInfo {
 # EnsureLocalInstallers, UploadInstallersToHosts
 #region orc_uploader
 #region InstallerUploader
-#region EnsureLocalInstallers
 #region GetAgentInstallerFeatures
 function GetAgentInstallerFeatures {
     # Features an agent installer declares in its version info: Comments = "features: a, b, c".
-    # Installers up to v1.2.13 have no version info and so declare none.
+    # GA installers (v1.1.23, v1.2.13 and older) declare no features; only the feature list counts, not the version.
     param (
         [string]$InstallerPath
     )
@@ -2557,6 +2556,7 @@ function TestAgentInstallerFeatures {
     return $false
 }
 #endregion TestAgentInstallerFeatures
+#region EnsureLocalInstallers
 function EnsureLocalInstallers {
     param (
         [Parameter(Mandatory=$true)]

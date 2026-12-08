@@ -1,10 +1,9 @@
 #region InstallerUploader
 
-#region EnsureLocalInstallers
 #region GetAgentInstallerFeatures
 function GetAgentInstallerFeatures {
     # Features an agent installer declares in its version info: Comments = "features: a, b, c".
-    # Installers up to v1.2.13 have no version info and so declare none.
+    # GA installers (v1.1.23, v1.2.13 and older) declare no features; only the feature list counts, not the version.
     param (
         [string]$InstallerPath
     )
@@ -59,6 +58,7 @@ function TestAgentInstallerFeatures {
 }
 #endregion TestAgentInstallerFeatures
 
+#region EnsureLocalInstallers
 function EnsureLocalInstallers {
     param (
         [Parameter(Mandatory=$true)]

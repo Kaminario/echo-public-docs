@@ -22,15 +22,15 @@ function SidName($sid) {
 }
 
 try {
-    # 1. the account and the groups it is in (S4U logon: the host asks the domain, no delegation needed)
+    # 1. the account and the groups it is in (Authz; over WinRM the domain usually refuses it: then only the account itself is checked)
     try {
         $accountSid = (New-Object System.Security.Principal.NTAccount($ServiceUser)).Translate([System.Security.Principal.SecurityIdentifier]).Value
     } catch {
         $result.Message = "cannot resolve $ServiceUser on this host: $($_.Exception.Message)"
         return $result
     }
-    # groups Windows would put in the account's logon token (Authz, as the agent installer does):
-    # no password, no logon, no delegation needed
+    # groups Windows would put in the account's logon token (Authz, as the agent installer does); this works
+    # where the session can ask the domain (locally, ssh), usually not over WinRM (no credentials to pass on)
     $authzSource = @'
 using System;
 using System.Collections.Generic;
