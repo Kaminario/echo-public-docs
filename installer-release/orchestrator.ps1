@@ -1988,7 +1988,7 @@ param($ServiceUser, $Grant, $DryRun)
 # "Deny log on as a service"; tells whether a GPO sets those rights; grants the right locally
 # only when Grant is set, DryRun is not, and no GPO sets it.
 $ErrorActionPreference = 'Stop'
-$result = @{ Status = 'error'; Message = ''; Gpo = ''; Via = ''; Admin = 'unknown'; AdminVia = '' }
+$result = @{ Status = 'error'; Message = ''; Gpo = ''; Via = ''; Admin = 'unknown'; AdminVia = ''; GroupError = '' }
 function SidName($sid) {
     try { return (New-Object System.Security.Principal.SecurityIdentifier($sid)).Translate([System.Security.Principal.NTAccount]).Value } catch { return $sid }
 }
@@ -2106,7 +2106,7 @@ public static class SilkAuthzGroups {
         $groupSids = @([SilkAuthzGroups]::Get($accountSid) | Where-Object { $_ -ne $accountSid })
         $groupsKnown = $true
     } catch {
-        $groupError = $_.Exception.Message
+        $groupError = $_.Exception.Message; if (-not $groupError) { $groupError = $_.Exception.GetType().Name }; $result.GroupError = $groupError
     }
     $holderSids = @($accountSid) + $groupSids
     if ($ServiceUser.EndsWith('$')) {
@@ -2241,7 +2241,7 @@ function GetLocalAdminIssue {
         }
         default {
             if ($Result.Status -eq 'error') { return $null }  # the logon right check already failed this host
-            return "cannot confirm that $ServiceUser is in the local Administrators group on this host: it is not a direct member and its groups could not be read ($($Result.Message)). The agent needs local admin; add it directly ($fix), then run again"
+            return "cannot confirm that $ServiceUser is in the local Administrators group on this host: it is not a direct member and its groups could not be read ($($Result.GroupError)). The agent needs local admin; add it directly ($fix) and run again, or, if you checked that it is an administrator through a group, run again with -SkipAdminCheck"
         }
     }
 }
@@ -2279,7 +2279,7 @@ function TestServiceLogonRight {
             $remoteParams = NewWinRMParams -HostInfo $HostInfo
             $r = Invoke-Command @remoteParams -ScriptBlock ([ScriptBlock]::Create($RemoteScriptText)) `
                                 -ArgumentList "$($HostInfo.service_user)", $Grant, $DryRun -ErrorAction Stop
-            return @{ Status = $r.Status; Message = $r.Message; Gpo = $r.Gpo; Via = $r.Via; Admin = $r.Admin; AdminVia = $r.AdminVia }
+            return @{ Status = $r.Status; Message = $r.Message; Gpo = $r.Gpo; Via = $r.Via; Admin = $r.Admin; AdminVia = $r.AdminVia; GroupError = $r.GroupError }
         } catch {
             return @{ Status = 'error'; Message = "remote check failed: $($_.Exception.Message)"; Gpo = ''; Via = ''; Admin = 'unknown'; AdminVia = '' }
         }
