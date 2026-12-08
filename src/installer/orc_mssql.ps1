@@ -452,9 +452,12 @@ function UpdateHostServiceCredentials {
             if (-not $promptedPasswords.ContainsKey($serviceUser)) {
                 WarningMessage "No service_pass for service account '$serviceUser'. Please enter its password."
                 $cred = Get-Credential -UserName $serviceUser -Message "Enter the password of the Silk Agent service account $serviceUser"
-                if (-not $cred) {
+                if (-not $cred -or $cred.Password.Length -eq 0) {
                     ErrorMessage "No password provided for service account '$serviceUser'. Cannot proceed."
                     return $false
+                }
+                if ($cred.UserName.TrimStart('\') -ne $serviceUser) {
+                    WarningMessage "The account was changed to '$($cred.UserName)' in the prompt; that is ignored: the service runs as '$serviceUser' (set service_user in the configuration to change it)."
                 }
                 $promptedPasswords[$serviceUser] = $cred.Password
             }

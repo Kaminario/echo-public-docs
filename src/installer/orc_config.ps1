@@ -319,8 +319,8 @@ function testSqlAuthSettings {
         ErrorMessage "Host '$hostAddr' uses sql_auth '$ENUM_SQL_AUTH_INTEGRATED' but has no 'service_user'. Update the host or a common section."
         return $false
     }
-    if ("$($HostInfo.service_user)" -notmatch '^[^\\/@\s]+\\[^\\/@\s]+$') {
-        ErrorMessage "Host '$hostAddr' has service_user '$($HostInfo.service_user)'. Use the DOMAIN\user form (for example QALAB\silk, or QALAB\silk-gmsa$ for a gMSA); a UPN (user@domain) is not supported."
+    if ("$($HostInfo.service_user)" -notmatch '^[^\\/@\s'']+\\[^\\/@\s'']+$') {
+        ErrorMessage "Host '$hostAddr' has service_user '$($HostInfo.service_user)'. Use the DOMAIN\user form (for example QALAB\silk, or QALAB\silk-gmsa$ for a gMSA); a UPN (user@domain) and an apostrophe in the name are not supported."
         return $false
     }
     return $true

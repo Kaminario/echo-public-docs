@@ -137,39 +137,6 @@ public static class SilkAuthzGroups {
     } catch {
         $groupError = $_.Exception.Message
     }
-    if (-not $groupsKnown) {
-        # A WinRM session usually cannot ask the domain for another account's groups (no
-        # credentials to pass on); the computer account can: read them in a one-shot task as SYSTEM
-        $tag = [guid]::NewGuid().ToString('N')
-        $taskName = "SilkLogonRightCheck-$tag"
-        $taskScript = Join-Path $env:SystemRoot "Temp\silk-groups-$tag.ps1"
-        $taskOut = Join-Path $env:SystemRoot "Temp\silk-groups-$tag.txt"
-        try {
-            $code = "try { Add-Type -TypeDefinition @'`r`n$authzSource`r`n'@`r`n" +
-                    "'ok:' + ([SilkAuthzGroups]::Get('$accountSid') -join ',') | Set-Content -Path '$taskOut' -Encoding ASCII } " +
-                    "catch { 'error:' + `$_.Exception.Message | Set-Content -Path '$taskOut' -Encoding ASCII }"
-            Set-Content -Path $taskScript -Value $code -Encoding UTF8
-            $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$taskScript`""
-            $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-            Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
-            Start-ScheduledTask -TaskName $taskName
-            $deadline = (Get-Date).AddSeconds(60)
-            while (-not (Test-Path $taskOut) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-            Start-Sleep -Milliseconds 300
-            $line = if (Test-Path $taskOut) { (Get-Content -Path $taskOut -Raw).Trim() } else { 'error:no answer within 60 s' }
-            if ($line.StartsWith('ok:')) {
-                $groupSids = @($line.Substring(3).Split(',') | Where-Object { $_ -and $_ -ne $accountSid })
-                $groupsKnown = $true
-            } else {
-                $groupError = "$groupError; as SYSTEM: $($line -replace '^error:', '')"
-            }
-        } catch {
-            $groupError = "$groupError; as SYSTEM: $($_.Exception.Message)"
-        } finally {
-            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-            Remove-Item -Path $taskScript, $taskOut -Force -ErrorAction SilentlyContinue
-        }
-    }
     $holderSids = @($accountSid) + $groupSids
     if ($ServiceUser.EndsWith('$')) {
         # the service control manager adds NT SERVICE\ALL SERVICES to a managed service account's

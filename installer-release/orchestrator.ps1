@@ -1195,8 +1195,8 @@ function testSqlAuthSettings {
         ErrorMessage "Host '$hostAddr' uses sql_auth '$ENUM_SQL_AUTH_INTEGRATED' but has no 'service_user'. Update the host or a common section."
         return $false
     }
-    if ("$($HostInfo.service_user)" -notmatch '^[^\\/@\s]+\\[^\\/@\s]+$') {
-        ErrorMessage "Host '$hostAddr' has service_user '$($HostInfo.service_user)'. Use the DOMAIN\user form (for example QALAB\silk, or QALAB\silk-gmsa$ for a gMSA); a UPN (user@domain) is not supported."
+    if ("$($HostInfo.service_user)" -notmatch '^[^\\/@\s'']+\\[^\\/@\s'']+$') {
+        ErrorMessage "Host '$hostAddr' has service_user '$($HostInfo.service_user)'. Use the DOMAIN\user form (for example QALAB\silk, or QALAB\silk-gmsa$ for a gMSA); a UPN (user@domain) and an apostrophe in the name are not supported."
         return $false
     }
     return $true
@@ -1849,9 +1849,12 @@ function UpdateHostServiceCredentials {
             if (-not $promptedPasswords.ContainsKey($serviceUser)) {
                 WarningMessage "No service_pass for service account '$serviceUser'. Please enter its password."
                 $cred = Get-Credential -UserName $serviceUser -Message "Enter the password of the Silk Agent service account $serviceUser"
-                if (-not $cred) {
+                if (-not $cred -or $cred.Password.Length -eq 0) {
                     ErrorMessage "No password provided for service account '$serviceUser'. Cannot proceed."
                     return $false
+                }
+                if ($cred.UserName.TrimStart('\') -ne $serviceUser) {
+                    WarningMessage "The account was changed to '$($cred.UserName)' in the prompt; that is ignored: the service runs as '$serviceUser' (set service_user in the configuration to change it)."
                 }
                 $promptedPasswords[$serviceUser] = $cred.Password
             }
@@ -2104,39 +2107,6 @@ public static class SilkAuthzGroups {
         $groupsKnown = $true
     } catch {
         $groupError = $_.Exception.Message
-    }
-    if (-not $groupsKnown) {
-        # A WinRM session usually cannot ask the domain for another account's groups (no
-        # credentials to pass on); the computer account can: read them in a one-shot task as SYSTEM
-        $tag = [guid]::NewGuid().ToString('N')
-        $taskName = "SilkLogonRightCheck-$tag"
-        $taskScript = Join-Path $env:SystemRoot "Temp\silk-groups-$tag.ps1"
-        $taskOut = Join-Path $env:SystemRoot "Temp\silk-groups-$tag.txt"
-        try {
-            $code = "try { Add-Type -TypeDefinition @'`r`n$authzSource`r`n'@`r`n" +
-                    "'ok:' + ([SilkAuthzGroups]::Get('$accountSid') -join ',') | Set-Content -Path '$taskOut' -Encoding ASCII } " +
-                    "catch { 'error:' + `$_.Exception.Message | Set-Content -Path '$taskOut' -Encoding ASCII }"
-            Set-Content -Path $taskScript -Value $code -Encoding UTF8
-            $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$taskScript`""
-            $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-            Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
-            Start-ScheduledTask -TaskName $taskName
-            $deadline = (Get-Date).AddSeconds(60)
-            while (-not (Test-Path $taskOut) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-            Start-Sleep -Milliseconds 300
-            $line = if (Test-Path $taskOut) { (Get-Content -Path $taskOut -Raw).Trim() } else { 'error:no answer within 60 s' }
-            if ($line.StartsWith('ok:')) {
-                $groupSids = @($line.Substring(3).Split(',') | Where-Object { $_ -and $_ -ne $accountSid })
-                $groupsKnown = $true
-            } else {
-                $groupError = "$groupError; as SYSTEM: $($line -replace '^error:', '')"
-            }
-        } catch {
-            $groupError = "$groupError; as SYSTEM: $($_.Exception.Message)"
-        } finally {
-            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-            Remove-Item -Path $taskScript, $taskOut -Force -ErrorAction SilentlyContinue
-        }
     }
     $holderSids = @($accountSid) + $groupSids
     if ($ServiceUser.EndsWith('$')) {
@@ -5205,6 +5175,13 @@ function createIntegratedConnectionString {
         }
         $params['Server'] = $discoveredServers[0]
         InfoMessage "Discovered SQL Server endpoint: $($params['Server'])"
+    } elseif ($params['Server'] -notmatch '\\') {
+        # sql_server is not tested here (see above): warn when no SQL Server on this host listens on its port
+        $port = if ($params['Server'] -match ',\s*(\d+)\s*$') { $Matches[1] } else { '1433' }
+        $discoveredPorts = @(GetMSSQLHostPorts | ForEach-Object { ($_ -split ',')[-1].Trim() } | Select-Object -Unique)
+        if ($discoveredPorts.Count -gt 0 -and $discoveredPorts -notcontains $port) {
+            WarningMessage "sql_server '$($params['Server'])': no SQL Server on this host listens on port $port (found: $($discoveredPorts -join ', ')). The agent will connect to it as set; check sql_server."
+        }
     }
     $parts = $params.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }
     return [string]::Join(';', $parts)
@@ -5224,8 +5201,13 @@ function WaitAgentServiceRunning {
     do {
         $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
         if ($service -and $service.Status -eq 'Running') {
-            InfoMessage "Service $serviceName is running"
-            return $null
+            # the agent reports Running before it reads its config: it must still run a few seconds later
+            Start-Sleep -Seconds 5
+            $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+            if ($service -and $service.Status -eq 'Running') {
+                InfoMessage "Service $serviceName is running"
+                return $null
+            }
         }
         Start-Sleep -Seconds 2
     } while ((Get-Date) -lt $deadline)
@@ -5234,7 +5216,7 @@ function WaitAgentServiceRunning {
     if ($SqlAuth -eq "integrated" -and "$ServiceUser".EndsWith('$')) {
         $message += " Check that the gMSA $ServiceUser is installed on this host (Test-ADServiceAccount), is a local administrator, has the 'Log on as a service' right (local policy, or the GPO that sets it), and has a SQL Server login."
     } elseif ($SqlAuth -eq "integrated") {
-        $message += " Check that $ServiceUser is a local administrator, has the 'Log on as a service' right, and has a SQL Server login."
+        $message += " Check that the password of $ServiceUser is right (no leading or trailing spaces), and that it is a local administrator, has the 'Log on as a service' right, and has a SQL Server login."
     }
     ErrorMessage $message
     return $message
@@ -5244,7 +5226,7 @@ function WaitAgentServiceRunning {
 function GetAgentInstallerRefusal {
     # Message for a non-zero agent installer exit code, with the "error:" lines of its install.log.
     # Exit code 2: the installer refused (bad account form, wrong password, no logon right,
-    # SQL connection failed, gMSA not usable on this host) and left the service unchanged.
+    # SQL connection failed, gMSA not usable on this host) (a check before the service is replaced leaves it unchanged).
     param (
         [Parameter(Mandatory=$false)]
         $ExitCode
@@ -5297,7 +5279,7 @@ function InstallSilkNodeAgent {
     }
     # Integrated security: the agent service runs as ServiceUser
     if ($ServiceUser -and $ServiceUser.EndsWith('$')) {
-        # gMSA: no /ServicePassword; the installer checks the gMSA and grants "Log on as a service"
+        # gMSA: no /ServicePassword; the installer checks the gMSA and "Log on as a service" (it does not grant it)
         InfoMessage "Agent service account: gMSA $ServiceUser (integrated security)"
         $arguments += @(
             '/UseIntegratedSecurity',

@@ -390,7 +390,7 @@ Integrated security notes:
   GA agent installer v1.1.23 checks only the password. Installers that declare
   `integrated-security` in their version info also check the account form, the
   logon right and the SQL connection. When a check fails they refuse with exit code 2
-  and leave the service unchanged. The orchestrator then fails the host and shows the
+  and, for a check before the service is replaced, leave the service unchanged. The orchestrator then fails the host and shows the
   `error:` lines of the installer's `install.log`.
 - No SQL connection test runs before install, also not in `-DryRun`: over WinRM it
   would test the WinRM account, not the service account. Without `sql_server` the first
@@ -427,10 +427,12 @@ Integrated security notes:
   refresh, so there the host fails, naming the GPO; the AD administrator adds the
   account, or a group it is in, to "Log on as a service" in that GPO. A deny entry is
   never removed. With `-DryRun` the grant is skipped and the hosts are not changed: the
-  run lists the hosts where a run without `-DryRun` would grant the right. In domains that do not let a computer read an
-  account's groups from the WinRM session, the check reads them in a one-shot
-  scheduled task as SYSTEM (removed afterwards); if that fails too, only the account
-  itself is checked (the error says so).
+  run lists the hosts where a run without `-DryRun` would grant the right. A WinRM
+  session usually cannot read a domain account's groups (it has no credentials to pass
+  on to the domain); then only the account itself is checked, in Administrators and in
+  "Log on as a service" (a gMSA also through NT SERVICE\ALL SERVICES), and the error
+  says the groups could not be read. If the account has the access through a domain
+  group, use `-SkipAdminCheck` for the administrator check, or give it the right directly.
   Installers that declare `logon-right-check` check the right again and refuse with
   exit code 2; no installer grants it.
 - When the account's password changes, update the service (`silk-agent.exe install

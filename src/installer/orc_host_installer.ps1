@@ -535,6 +535,13 @@ function createIntegratedConnectionString {
         }
         $params['Server'] = $discoveredServers[0]
         InfoMessage "Discovered SQL Server endpoint: $($params['Server'])"
+    } elseif ($params['Server'] -notmatch '\\') {
+        # sql_server is not tested here (see above): warn when no SQL Server on this host listens on its port
+        $port = if ($params['Server'] -match ',\s*(\d+)\s*$') { $Matches[1] } else { '1433' }
+        $discoveredPorts = @(GetMSSQLHostPorts | ForEach-Object { ($_ -split ',')[-1].Trim() } | Select-Object -Unique)
+        if ($discoveredPorts.Count -gt 0 -and $discoveredPorts -notcontains $port) {
+            WarningMessage "sql_server '$($params['Server'])': no SQL Server on this host listens on port $port (found: $($discoveredPorts -join ', ')). The agent will connect to it as set; check sql_server."
+        }
     }
 
     $parts = $params.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }
@@ -556,8 +563,13 @@ function WaitAgentServiceRunning {
     do {
         $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
         if ($service -and $service.Status -eq 'Running') {
-            InfoMessage "Service $serviceName is running"
-            return $null
+            # the agent reports Running before it reads its config: it must still run a few seconds later
+            Start-Sleep -Seconds 5
+            $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+            if ($service -and $service.Status -eq 'Running') {
+                InfoMessage "Service $serviceName is running"
+                return $null
+            }
         }
         Start-Sleep -Seconds 2
     } while ((Get-Date) -lt $deadline)
@@ -567,7 +579,7 @@ function WaitAgentServiceRunning {
     if ($SqlAuth -eq "integrated" -and "$ServiceUser".EndsWith('$')) {
         $message += " Check that the gMSA $ServiceUser is installed on this host (Test-ADServiceAccount), is a local administrator, has the 'Log on as a service' right (local policy, or the GPO that sets it), and has a SQL Server login."
     } elseif ($SqlAuth -eq "integrated") {
-        $message += " Check that $ServiceUser is a local administrator, has the 'Log on as a service' right, and has a SQL Server login."
+        $message += " Check that the password of $ServiceUser is right (no leading or trailing spaces), and that it is a local administrator, has the 'Log on as a service' right, and has a SQL Server login."
     }
     ErrorMessage $message
     return $message
@@ -578,7 +590,7 @@ function WaitAgentServiceRunning {
 function GetAgentInstallerRefusal {
     # Message for a non-zero agent installer exit code, with the "error:" lines of its install.log.
     # Exit code 2: the installer refused (bad account form, wrong password, no logon right,
-    # SQL connection failed, gMSA not usable on this host) and left the service unchanged.
+    # SQL connection failed, gMSA not usable on this host) (a check before the service is replaced leaves it unchanged).
     param (
         [Parameter(Mandatory=$false)]
         $ExitCode
@@ -634,7 +646,7 @@ function InstallSilkNodeAgent {
 
     # Integrated security: the agent service runs as ServiceUser
     if ($ServiceUser -and $ServiceUser.EndsWith('$')) {
-        # gMSA: no /ServicePassword; the installer checks the gMSA and grants "Log on as a service"
+        # gMSA: no /ServicePassword; the installer checks the gMSA and "Log on as a service" (it does not grant it)
         InfoMessage "Agent service account: gMSA $ServiceUser (integrated security)"
         $arguments += @(
             '/UseIntegratedSecurity',
