@@ -372,9 +372,14 @@ function SaveInstallationResults {
 
         InfoMessage ""
 
+        $notInstalled = @($Config.hosts | Where-Object { $_.issues.Count -gt 0 -and -not $_.result })
         if ($script:NumOfFailedHosts -gt 0) {
             ErrorMessage "Installation failed on $script:NumOfFailedHosts host(s). Check the logs for details."
-        } else {
+        }
+        if ($notInstalled.Count -gt 0) {
+            ErrorMessage "$($notInstalled.Count) host(s) were NOT installed, they were left out before the install: $(($notInstalled | ForEach-Object { $_.host_addr }) -join ', ')"
+        }
+        if ($script:NumOfFailedHosts -eq 0 -and $notInstalled.Count -eq 0) {
             InfoMessage "Installation completed successfully on all hosts."
         }
 

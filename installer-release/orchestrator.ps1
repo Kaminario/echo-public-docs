@@ -514,11 +514,16 @@ function DisplayInstallationSummary {
     $successfulHosts = @($Hosts | Where-Object { $_.result.JobState -eq 'Success' }).Count
     $failedHosts = @($Hosts | Where-Object { $_.result.JobState -eq 'Failed' }).Count
     $hostsWithIssues = @($Hosts | Where-Object { $_.issues.Count -gt 0 }).Count
+    # left out before the install (connectivity, credentials, service account check): no install result
+    $notInstalledHosts = @($Hosts | Where-Object { $_.issues.Count -gt 0 -and -not $_.result }).Count
     InfoMessage "=============== INSTALLATION SUMMARY ==============="
     InfoMessage "Total hosts: $totalHosts"
     InfoMessage "Successful: $successfulHosts"
     InfoMessage "Failed: $failedHosts"
     InfoMessage "With issues: $hostsWithIssues"
+    if ($notInstalledHosts -gt 0) {
+        ErrorMessage "Not installed (left out before the install, see HOSTS WITH ISSUES): $notInstalledHosts"
+    }
     InfoMessage "=================================================="
 }
 #endregion HostsSummaryReport
@@ -2322,7 +2327,10 @@ function TestServiceLogonRight {
         switch ($result.Status) {
             'ok'          { InfoMessage "Host $($hostInfo.host_addr): $serviceUser has 'Log on as a service' (via $($result.Via))$(if ($result.Gpo) { ", set by Group Policy '$($result.Gpo)'" })" }
             'granted'     { ImportantMessage "Host $($hostInfo.host_addr): granted 'Log on as a service' to $serviceUser (local security policy; no GPO sets that right)" }
-            'would_grant' { ImportantMessage "Host $($hostInfo.host_addr): DryRun: -GrantLogonRight skipped, nothing changed. $serviceUser lacks 'Log on as a service'; a run without -DryRun grants it (no GPO sets that right)" }
+            'would_grant' {
+                ImportantMessage "Host $($hostInfo.host_addr): DryRun: -GrantLogonRight skipped, nothing changed. $serviceUser lacks 'Log on as a service'; a run without -DryRun grants it (no GPO sets that right)"
+                Add-Member -InputObject $hostInfo -MemberType NoteProperty -Name "logon_right_pending" -Value $true -Force
+            }
         }
         if ($result.Admin -eq 'yes') {
             InfoMessage "Host $($hostInfo.host_addr): $serviceUser is a local administrator$(if ($result.AdminVia) { " ($($result.AdminVia))" })"
@@ -2357,9 +2365,14 @@ function TestServiceLogonRight {
         }
     } else {
         $skipped = @($hosts | Where-Object { $_.admin_check_skipped })
+        $pending = @($hosts | Where-Object { $_.logon_right_pending })
         if ($skipped.Count -gt 0) {
             WarningMessage "Service account check passed on all $($hosts.Count) host(s), but local administrator is NOT confirmed on $($skipped.Count) (-SkipAdminCheck): $(($skipped | ForEach-Object { $_.host_addr }) -join ', ')"
-        } else {
+        }
+        if ($pending.Count -gt 0) {
+            WarningMessage "DryRun: 'Log on as a service' is still missing on $($pending.Count) host(s); a run with -GrantLogonRight and without -DryRun grants it: $(($pending | ForEach-Object { $_.host_addr }) -join ', ')"
+        }
+        if ($skipped.Count -eq 0 -and $pending.Count -eq 0) {
             ImportantMessage "Service account check passed on all $($hosts.Count) host(s): local administrator and 'Log on as a service'."
         }
     }
@@ -3257,9 +3270,14 @@ function SaveInstallationResults {
         # Display short summary to console
         DisplayInstallationSummary -Hosts $Config.hosts
         InfoMessage ""
+        $notInstalled = @($Config.hosts | Where-Object { $_.issues.Count -gt 0 -and -not $_.result })
         if ($script:NumOfFailedHosts -gt 0) {
             ErrorMessage "Installation failed on $script:NumOfFailedHosts host(s). Check the logs for details."
-        } else {
+        }
+        if ($notInstalled.Count -gt 0) {
+            ErrorMessage "$($notInstalled.Count) host(s) were NOT installed, they were left out before the install: $(($notInstalled | ForEach-Object { $_.host_addr }) -join ', ')"
+        }
+        if ($script:NumOfFailedHosts -eq 0 -and $notInstalled.Count -eq 0) {
             InfoMessage "Installation completed successfully on all hosts."
         }
         InfoMessage "Completed hosts saved to: $ProcessedHostsPath"
