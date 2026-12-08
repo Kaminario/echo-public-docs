@@ -35,13 +35,37 @@ function GenerateConfigTemplate {
     $installDir = Read-Host "Target installation directory (press Enter for default)"
     $InstallToDirectory = $installDir.Trim()
 
-    $templateConfigJson = '{"installers":{"agent":{"path": ""},"vss": {"path": ""}},"common":{"install_agent":true,"install_vss":true,"install_to_directory":"","sdp_id":"sdp_id","sdp_user":"sdp_user","sdp_pass":"sdp_pass","sql_user":"sql_user","sql_pass":"sql_pass","sql_server":"host,port","flex_host_ip":"flex-ip","flex_user":"flex_user","flex_pass":"flex_pass","host_user":"host_user","host_pass":"host_pass","host_auth":"unset","winrm_transport":"auto","mount_points_directory":"C:\\MountPoints"},"hosts":[{"host_addr":"host_ip","sql_user":"sql_user_1","sql_pass":"sql_pass_1"},"host_ip","host_ip"]}'
+    Write-Host ""
+    Write-Host "How the agent connects to SQL Server:" -ForegroundColor Yellow
+    Write-Host "  - S: SQL login (sql_user / sql_pass)"
+    Write-Host "  - I: Windows integrated security; the agent service runs as a domain user or a gMSA (service_user)"
+    $sqlAuthAnswer = Read-Host "SQL authentication for the agent (S/i)"
+    $UseIntegrated = ($sqlAuthAnswer.Trim() -eq 'I' -or $sqlAuthAnswer.Trim() -eq 'i')
+
+    $templateConfigJson = '{"installers":{"agent":{"path": ""},"vss": {"path": ""}},"common":{"install_agent":true,"install_vss":true,"install_to_directory":"","sdp_id":"sdp_id","sdp_user":"sdp_user","sdp_pass":"sdp_pass","sql_auth":"sql","sql_user":"sql_user","sql_pass":"sql_pass","service_user":"","service_pass":"","sql_server":"localhost,1433","flex_host_ip":"flex-ip","flex_user":"flex_user","flex_pass":"flex_pass","host_user":"host_user","host_pass":"host_pass","host_auth":"unset","winrm_transport":"auto","mount_points_directory":"C:\\MountPoints"},"hosts":[{"host_addr":"host_ip","sql_user":"sql_user_1","sql_pass":"sql_pass_1"},"host_ip","host_ip"]}'
 
     # load template as json, make chages, and dump in a pretty way
     $ConfObj = $templateConfigJson | ConvertFrom-Json
 
     $ConfObj.common.install_vss = $InstallVSS
     $ConfObj.common.install_to_directory = $InstallToDirectory
+
+    if ($UseIntegrated) {
+        # the agent logs in to SQL Server as its service account: no SQL login in the config
+        $ConfObj.common.sql_auth = $ENUM_SQL_AUTH_INTEGRATED
+        $ConfObj.common.PSObject.Properties.Remove('sql_user')
+        $ConfObj.common.PSObject.Properties.Remove('sql_pass')
+        for ($i = 0; $i -lt $ConfObj.hosts.Count; $i++) {
+            if ($ConfObj.hosts[$i] -isnot [string]) {
+                $ConfObj.hosts[$i] = $ConfObj.hosts[$i].host_addr
+            }
+        }
+    } else {
+        # service_user / service_pass are used only with sql_auth integrated
+        $ConfObj.common.sql_auth = $ENUM_SQL_AUTH_SQL
+        $ConfObj.common.PSObject.Properties.Remove('service_user')
+        $ConfObj.common.PSObject.Properties.Remove('service_pass')
+    }
 
     if ($UseKerberos) {
         $ConfObj.common.host_auth = $ENUM_ACTIVE_DIRECTORY
@@ -80,7 +104,12 @@ function GenerateConfigTemplate {
         Write-Host "Configuration template created successfully: $configPath" -ForegroundColor Green
         Write-Host ""
         Write-Host "Please edit the config.json file with your specific values." -ForegroundColor Yellow
-        Write-Host "- Update SQL credentials and mount point directories as needed"
+        if ($UseIntegrated) {
+            Write-Host "- Set service_user (DOMAIN\user, or DOMAIN\name`$ for a gMSA); leave service_pass empty to be asked, or for a gMSA"
+            Write-Host "- Create the SQL login [DOMAIN\name] FROM WINDOWS for the service account first (see readme, Database Authentication Modes)"
+        } else {
+            Write-Host "- Update SQL credentials and mount point directories as needed"
+        }
         Write-Host "- Add or remove hosts as required"
         Write-Host ""
     } catch {
@@ -317,7 +346,7 @@ function ReadConfigFile {
     #     "sdp_pass": "sdp_pass",
     #     "sql_user": "sql_user",
     #     "sql_pass": "sql_pass",
-    #     "sql_server": "host,port",
+    #     "sql_server": "localhost,1433", // the agent connects on its own host; empty = discover
     #     "sql_auth": "sql",           // optional: sql (default) or integrated
     #     "service_user": "DOMAIN\\user", // integrated only: account the agent service runs as
     #     "service_pass": "service_pass",  // integrated only: asked for when missing

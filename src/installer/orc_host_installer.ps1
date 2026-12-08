@@ -565,7 +565,7 @@ function WaitAgentServiceRunning {
     $status = if ($service) { $service.Status } else { "not installed" }
     $message = "Service $serviceName is not running after install (status: $status)."
     if ($SqlAuth -eq "integrated" -and "$ServiceUser".EndsWith('$')) {
-        $message += " Check that the gMSA $ServiceUser is installed on this host (Test-ADServiceAccount), is a local administrator, and has a SQL Server login."
+        $message += " Check that the gMSA $ServiceUser is installed on this host (Test-ADServiceAccount), is a local administrator, has the 'Log on as a service' right (local policy, or the GPO that sets it), and has a SQL Server login."
     } elseif ($SqlAuth -eq "integrated") {
         $message += " Check that $ServiceUser is a local administrator, has the 'Log on as a service' right, and has a SQL Server login."
     }

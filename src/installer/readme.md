@@ -385,7 +385,8 @@ don't call `Invoke-Command -ComputerName` / `New-PSSession` directly.
 Integrated security notes:
 - Prepare the account on every host first: member of the local Administrators group,
   the "Log on as a service" right, and a SQL Server login (`CREATE LOGIN [DOMAIN\user]
-  FROM WINDOWS`) with the agent permissions. The orchestrator checks none of this. The
+  FROM WINDOWS`) with the agent permissions. The orchestrator checks the group and the
+  logon right (below; `-GrantLogonRight` can grant the right), not the login. The
   GA agent installer v1.1.23 checks only the password. Installers that declare
   `integrated-security` in their version info also check the account form, the
   logon right and the SQL connection. When a check fails they refuse with exit code 2
@@ -405,8 +406,33 @@ Integrated security notes:
   info (`(Get-Item <installer>).VersionInfo.Comments` = `features: ..., gmsa`); with an
   older installer the orchestrator stops before touching any host. Prepare on each
   host: `Install-ADServiceAccount` / `Test-ADServiceAccount` = True, local
-  Administrators, SQL login `[DOMAIN\name$] FROM WINDOWS`. The installer grants
-  "Log on as a service" to the gMSA.
+  Administrators, "Log on as a service", SQL login `[DOMAIN\name$] FROM WINDOWS`.
+- Local administrator (domain user and gMSA): every run, `-DryRun` included, checks on
+  each host that `service_user` is in the local Administrators group, directly or
+  through a group (the agent brings disks online, mounts them, runs VSS and rewrites
+  its configuration in Program Files). A host where it is not, or where that cannot be
+  confirmed, fails loudly and is not installed. The orchestrator never adds it: run
+  `Add-LocalGroupMember -Group Administrators -Member 'DOMAIN\name'` on the host.
+  `-SkipAdminCheck` turns that failure into a warning and installs anyway, for a
+  customer whose account has the access by another setup; if it does not, the agent
+  fails later (at service start, or at its first disk or VSS task).
+- "Log on as a service" (domain user and gMSA): every run, `-DryRun` included, checks
+  on each host that `service_user`, or a group it is in, holds the right and is not in
+  "Deny log on as a service" (for a gMSA, `NT SERVICE\ALL SERVICES` counts too: Windows
+  adds it to a gMSA's service logon, and it holds the right by default; not for a
+  user). A host that fails is not installed, and the error says
+  what to change. Nothing is granted by default. With `-GrantLogonRight` the
+  orchestrator grants a missing right to `service_user` in local security policy, but
+  only where no Group Policy sets that right: a GPO replaces the local list at its next
+  refresh, so there the host fails, naming the GPO; the AD administrator adds the
+  account, or a group it is in, to "Log on as a service" in that GPO. A deny entry is
+  never removed. With `-DryRun` the grant is skipped and the hosts are not changed: the
+  run lists the hosts where a run without `-DryRun` would grant the right. In domains that do not let a computer read an
+  account's groups from the WinRM session, the check reads them in a one-shot
+  scheduled task as SYSTEM (removed afterwards); if that fails too, only the account
+  itself is checked (the error says so).
+  Installers that declare `logon-right-check` check the right again and refuse with
+  exit code 2; no installer grants it.
 - When the account's password changes, update the service (`silk-agent.exe install
   -user=DOMAIN\user -password=<new>`); otherwise the agent fails at its next start.
 - Switching a host back to `sql`: with an agent installer that declares `local-system`
@@ -491,7 +517,8 @@ Integrated security notes:
 #### Setting Up Development Environment
 
 ```powershell
-# 1. Generate configuration template
+# 1. Generate configuration template (asks: AD or local host login, VSS, install
+#    directory, and SQL login or integrated security for the agent: sets sql_auth)
 .\orchestrator.ps1 -CreateConfigTemplate
 
 # 2. Edit the generated config.json with your environment details

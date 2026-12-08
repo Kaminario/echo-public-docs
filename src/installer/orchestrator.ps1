@@ -52,6 +52,29 @@
     Over HTTPS the certificate checks are skipped, so self-signed listener certificates work.
     Overrides winrm_transport in the configuration file (common or per host; default auto).
 
+.PARAMETER GrantLogonRight
+    Integrated security (sql_auth integrated) only. Every run, -DryRun included, checks that
+    service_user is in the local Administrators group (directly or through a group; never
+    added by the orchestrator) and that it, or a group it is in, has "Log on as a service" on each host and is not in
+    "Deny log on as a service"; a host that fails is not installed. With this switch a missing
+    right is granted to service_user in local security policy, but only where no Group Policy
+    sets that right (a GPO would replace the local grant): there the host fails and the message
+    names the GPO to change. With -DryRun the grant is skipped and nothing is changed: the
+    hosts where a run without -DryRun would grant it are listed.
+
+.PARAMETER SkipAdminCheck
+    Integrated security only. A host where service_user is not seen in the local Administrators
+    group (directly or through a group) normally fails. With this switch it gets a warning and is
+    installed anyway: for a customer whose account has the access by another setup. If it does
+    not, the agent fails later (the service stops at start, or its first disk or VSS task fails).
+    The "Log on as a service" check still applies.
+
+.EXAMPLE
+    .\orchestrator.ps1 -ConfigPath "config.json" -DryRun -GrantLogonRight
+
+    Checks the hosts; the grant is skipped (nothing changes) and the hosts where it would be
+    granted are listed.
+
 .EXAMPLE
     .\orchestrator.ps1 -ConfigPath ".\config.json"
 
@@ -178,7 +201,13 @@ param (
 
     [Parameter(Mandatory=$false, HelpMessage="WinRM transport: auto (HTTPS 5986 first, HTTP 5985 fallback), https or http. Overrides winrm_transport in the config file")]
     [ValidateSet('auto', 'https', 'http')]
-    [string]$WinRM
+    [string]$WinRM,
+
+    [Parameter(Mandatory=$false, HelpMessage="Integrated security: grant 'Log on as a service' to service_user on hosts where it is missing and no Group Policy sets that right")]
+    [switch]$GrantLogonRight,
+
+    [Parameter(Mandatory=$false, HelpMessage="Integrated security: install even where service_user is not seen in the local Administrators group (warning instead of failure)")]
+    [switch]$SkipAdminCheck
 )
 
 Write-Host @"
@@ -275,6 +304,8 @@ $script:processedHostsFile = $processedHostsFile
 . ./orc_requirements.ps1
 # UpdateHostSqlConnectionString
 . ./orc_mssql.ps1
+
+. ./orc_logon_right.ps1
 # UpdateSDPCredentials, GetSDPInfo
 . ./orc_sdp.ps1
 # EnsureLocalInstallers, UploadInstallersToHosts
@@ -402,6 +433,9 @@ function MainOrchestrator {
             ErrorMessage "SQL credential validation failed. Cannot proceed with installation."
             return
         }
+
+        # Integrated security: the service account needs "Log on as a service" on each host
+        TestServiceLogonRight -Config $config -Grant $GrantLogonRight.IsPresent -DryRun $DryRun.IsPresent -SkipAdminCheck $SkipAdminCheck.IsPresent -MaxConcurrency $script:MaxConcurrency
 
         # Login to Silk Flex and get the token
         $flexToken = UpdateFlexAuthToken -Config $config
