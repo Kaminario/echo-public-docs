@@ -77,12 +77,13 @@ public static class SilkAuthzGroups {
             uint st = LsaEnumerateAccountsWithUserRight(policy, ref r, out buf, out count);
             if (st == 0x8000001A) return new string[0]; // STATUS_NO_MORE_ENTRIES: nobody holds it
             if (st != 0) throw new Win32Exception(LsaNtStatusToWinError(st));
-            List<string> list = new List<string>();
-            for (int i = 0; i < count; i++) {
-                list.Add(new SecurityIdentifier(Marshal.ReadIntPtr(buf, i * IntPtr.Size)).Value);
-            }
-            LsaFreeMemory(buf);
-            return list.ToArray();
+            try {
+                List<string> list = new List<string>();
+                for (int i = 0; i < count; i++) {
+                    list.Add(new SecurityIdentifier(Marshal.ReadIntPtr(buf, i * IntPtr.Size)).Value);
+                }
+                return list.ToArray();
+            } finally { LsaFreeMemory(buf); }
         } finally { Marshal.FreeHGlobal(r.Buffer); LsaClose(policy); }
     }
     public static void Grant(string sidString, string right) {
