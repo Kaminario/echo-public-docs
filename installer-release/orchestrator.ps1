@@ -188,7 +188,7 @@ Set-Variable -Name ENUM_SQL_AUTH_INTEGRATED -Value "integrated" -Option AllScope
 # Component versions and installer URLs
 #region orc_component_versions
 # Component versions - update these to lock specific releases
-Set-Variable -Name SilkAgentVersion -Value "v1.1.23" -Option AllScope -Scope Script
+Set-Variable -Name SilkAgentVersion -Value "v1.1.24" -Option AllScope -Scope Script
 Set-Variable -Name SvssVersion -Value "2.0.20" -Option AllScope -Scope Script
 # Installer URLs
 Set-Variable -Name SilkAgentURL -Value "https://storage.googleapis.com/silk-public-files/silk-agent-installer-$SilkAgentVersion.exe" -Option AllScope -Scope Script
