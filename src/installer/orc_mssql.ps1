@@ -290,8 +290,16 @@ function ValidateHostSQLCredentials {
     # Check if any hosts need Agent installation
     $hostsNeedingAgent = @($goodHost | Where-Object { $_.install_agent -eq $true })
 
+    # Integrated security: the agent connects as its service account, which the orchestrator
+    # cannot test over WinRM (that would test the WinRM account), so these hosts are not checked here
+    $integratedHosts = @($hostsNeedingAgent | Where-Object { $_.sql_auth -eq $ENUM_SQL_AUTH_INTEGRATED })
+    foreach ($hostInfo in $integratedHosts) {
+        InfoMessage "Host $($hostInfo.host_addr) uses integrated security (service account $($hostInfo.service_user)) - skipping SQL credential validation"
+    }
+    $hostsNeedingAgent = @($hostsNeedingAgent | Where-Object { $_.sql_auth -ne $ENUM_SQL_AUTH_INTEGRATED })
+
     if ($hostsNeedingAgent.Count -eq 0) {
-        InfoMessage "No hosts require Agent installation - skipping SQL credential validation"
+        InfoMessage "No hosts require SQL login validation - skipping SQL credential validation"
         return $true
     }
 
@@ -341,7 +349,7 @@ function ValidateHostSQLCredentials {
         # If all hosts passed, we're done
         if ($hostsNeedingAgent.Count -eq 0) {
             # Generate comprehensive validation summary
-            $allHostsNeedingAgent = @($Config.hosts | Where-Object { $_.install_agent -eq $true })
+            $allHostsNeedingAgent = @($Config.hosts | Where-Object { $_.install_agent -eq $true -and $_.sql_auth -ne $ENUM_SQL_AUTH_INTEGRATED })
             $successfulHosts = @($allHostsNeedingAgent | Where-Object { $_.issues.Count -eq 0 })
             $failedHosts = @($allHostsNeedingAgent | Where-Object { $_.issues.Count -gt 0 })
             
@@ -413,6 +421,58 @@ function ValidateHostSQLCredentials {
 }
 #endregion ValidateHostSQLCredentials
 
+#region UpdateHostServiceCredentials
+function UpdateHostServiceCredentials {
+    <#
+    .SYNOPSIS
+        Sets service_credential on integrated security hosts.
+
+    .DESCRIPTION
+        The agent service runs as service_user. A missing service_pass is asked for once per
+        service account and used for every host with that account; a gMSA (DOMAIN\name$)
+        gets an empty password. Nothing is checked here:
+        the agent installer checks the password, and the service start shows the rest.
+    #>
+    param (
+        [Parameter(Mandatory=$false)]
+        [Array]$HostEntries = @()
+    )
+
+    $promptedPasswords = @{}
+    foreach ($hostInfo in $HostEntries) {
+        $serviceUser = "$($hostInfo.service_user)"
+        if (IsGmsaAccount -UserName $serviceUser) {
+            # gMSA: Windows manages the password; the installer gets no /ServicePassword
+            $hostInfo.service_credential = New-Object System.Management.Automation.PSCredential($serviceUser, (New-Object System.Security.SecureString))
+            InfoMessage "Host $($hostInfo.host_addr): agent service will run as gMSA $serviceUser (integrated security, no password)"
+            continue
+        }
+        $servicePass = $hostInfo.service_pass
+        if (-not $servicePass) {
+            if (-not $promptedPasswords.ContainsKey($serviceUser)) {
+                WarningMessage "No service_pass for service account '$serviceUser'. Please enter its password."
+                $cred = Get-Credential -UserName $serviceUser -Message "Enter the password of the Silk Agent service account $serviceUser"
+                if (-not $cred -or $cred.Password.Length -eq 0) {
+                    ErrorMessage "No password provided for service account '$serviceUser'. Cannot proceed."
+                    return $false
+                }
+                if ($cred.UserName.TrimStart('\') -ne $serviceUser) {
+                    WarningMessage "The account was changed to '$($cred.UserName)' in the prompt; that is ignored: the service runs as '$serviceUser' (set service_user in the configuration to change it)."
+                }
+                $promptedPasswords[$serviceUser] = $cred.Password
+            }
+            $servicePass = $promptedPasswords[$serviceUser]
+        }
+        if ($servicePass -isnot [System.Security.SecureString]) {
+            $servicePass = ConvertTo-SecureString -String "$servicePass" -AsPlainText -Force
+        }
+        $hostInfo.service_credential = New-Object System.Management.Automation.PSCredential($serviceUser, $servicePass)
+        InfoMessage "Host $($hostInfo.host_addr): agent service will run as $serviceUser (integrated security)"
+    }
+    return $true
+}
+#endregion UpdateHostServiceCredentials
+
 #region UpdateHostSqlConnectionString
 function UpdateHostSqlConnectionString {
     param (
@@ -438,9 +498,16 @@ function UpdateHostSqlConnectionString {
         return $true
     }
 
+    # Integrated security hosts need the service account password, not SQL credentials
+    $integratedHosts = @($hostsNeedingAgent | Where-Object { $_.sql_auth -eq $ENUM_SQL_AUTH_INTEGRATED })
+    if (-not (UpdateHostServiceCredentials -HostEntries $integratedHosts)) {
+        return $false
+    }
+    $hostsNeedingAgent = @($hostsNeedingAgent | Where-Object { $_.sql_auth -ne $ENUM_SQL_AUTH_INTEGRATED })
+
     # Check if any hosts requiring Agent are missing SQL credentials
     foreach ($hostInfo in $hostsNeedingAgent) {
-        DebugMessage "Checking host $($hostInfo.host_addr) - sql_user='$($hostInfo.sql_user)' sql_pass='$($hostInfo.sql_pass)'"
+        DebugMessage "Checking host $($hostInfo.host_addr) - sql_user='$($hostInfo.sql_user)'"
         if ([string]::IsNullOrEmpty($hostInfo.sql_user) -or [string]::IsNullOrEmpty($hostInfo.sql_pass)) {
             DebugMessage "Host $($hostInfo.host_addr) missing credentials, setting shouldPromptForCredentials=true"
             $shouldPromptForCredentials = $true
@@ -467,7 +534,7 @@ function UpdateHostSqlConnectionString {
         DebugMessage "Applying credentials to hosts with missing sql_user or sql_pass"
 
         # Apply credentials to all hosts that are missing either username or password
-        foreach ($hostInfo in $Config.hosts) {
+        foreach ($hostInfo in $hostsNeedingAgent) {
             if ([string]::IsNullOrEmpty($hostInfo.sql_user) -or [string]::IsNullOrEmpty($hostInfo.sql_pass)) {
                 DebugMessage "Updating both sql_user and sql_pass for host $($hostInfo.host_addr)"
                 $hostInfo.sql_user = $defaultSqlUser
@@ -478,16 +545,23 @@ function UpdateHostSqlConnectionString {
 
     foreach ($hostInfo in $Config.hosts) {
         # Build connection string parameters
-        $hostSqlPass = if ($hostInfo.sql_pass -is [System.Security.SecureString]) {
-            DebugMessage "Retrieving SQL password for host $($hostInfo.host_addr)"
-            ConvertSecureStringToPlainText -SecureString $hostInfo.sql_pass
+        if ($hostInfo.sql_auth -eq $ENUM_SQL_AUTH_INTEGRATED) {
+            $connectionParams = @{
+                'Integrated Security' = 'true'
+                'Application Name' = 'SilkAgent'
+            }
         } else {
-            $hostInfo.sql_pass
-        }
-        $connectionParams = @{
-            'User ID' = $hostInfo.sql_user
-            'Password' = $hostSqlPass
-            'Application Name' = 'SilkAgent'
+            $hostSqlPass = if ($hostInfo.sql_pass -is [System.Security.SecureString]) {
+                DebugMessage "Retrieving SQL password for host $($hostInfo.host_addr)"
+                ConvertSecureStringToPlainText -SecureString $hostInfo.sql_pass
+            } else {
+                $hostInfo.sql_pass
+            }
+            $connectionParams = @{
+                'User ID' = $hostInfo.sql_user
+                'Password' = $hostSqlPass
+                'Application Name' = 'SilkAgent'
+            }
         }
 
         # Add SQL Server parameter if specified (bypasses endpoint discovery)

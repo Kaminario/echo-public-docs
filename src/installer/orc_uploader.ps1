@@ -1,5 +1,63 @@
 #region InstallerUploader
 
+#region GetAgentInstallerFeatures
+function GetAgentInstallerFeatures {
+    # Features an agent installer declares in its version info: Comments = "features: a, b, c".
+    # GA installers (v1.1.23, v1.2.13 and older) declare no features; only the feature list counts, not the version.
+    param (
+        [string]$InstallerPath
+    )
+    if (-not $InstallerPath -or -not (Test-Path $InstallerPath)) {
+        return @()
+    }
+    $comments = "$((Get-Item -Path $InstallerPath).VersionInfo.Comments)"
+    if ($comments -notmatch '(?i)features:\s*(.*)$') {
+        return @()
+    }
+    return @($Matches[1] -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { $_.ToLower() })
+}
+#endregion GetAgentInstallerFeatures
+
+#region TestAgentInstallerFeatures
+function TestAgentInstallerFeatures {
+    <#
+    .SYNOPSIS
+        Stops before any host is touched if the config needs a feature the agent installer lacks.
+
+    .DESCRIPTION
+        A gMSA service account (service_user ending in $) needs an installer with the "gmsa" feature.
+        A SQL login or a domain user with a password works with every installer.
+        Also sets agent_local_system on each host: true for SQL login hosts when the installer has
+        the "local-system" feature, so /LocalSystem moves a host that ran as a user or gMSA back
+        to Local System. Older installers keep the existing service account.
+    #>
+    param (
+        [Parameter(Mandatory=$true)]
+        [PSCustomObject]$Config,
+        [string]$AgentInstallerPath
+    )
+    $features = GetAgentInstallerFeatures -InstallerPath $AgentInstallerPath
+    InfoMessage "Agent installer features: $(if ($features) { $features -join ', ' } else { 'none declared' })"
+    $hasLocalSystem = $features -contains 'local-system'
+    foreach ($hostInfo in @($Config.hosts)) {
+        $isSqlLogin = $hostInfo.sql_auth -ne $ENUM_SQL_AUTH_INTEGRATED
+        Add-Member -InputObject $hostInfo -MemberType NoteProperty -Name 'agent_local_system' -Value ($hasLocalSystem -and $isSqlLogin) -Force
+    }
+    $gmsaHosts = @($Config.hosts | Where-Object {
+        $_.install_agent -and $_.sql_auth -eq $ENUM_SQL_AUTH_INTEGRATED -and (IsGmsaAccount -UserName $_.service_user)
+    })
+    if ($gmsaHosts.Count -eq 0) {
+        return $true
+    }
+    if ($features -contains 'gmsa') {
+        return $true
+    }
+    $hostList = ($gmsaHosts | ForEach-Object { "$($_.host_addr) ($($_.service_user))" }) -join ', '
+    ErrorMessage "Agent installer '$AgentInstallerPath' does not support a gMSA service account (hosts: $hostList). Use an agent installer with gMSA support, or a domain user with a password."
+    return $false
+}
+#endregion TestAgentInstallerFeatures
+
 #region EnsureLocalInstallers
 function EnsureLocalInstallers {
     param (

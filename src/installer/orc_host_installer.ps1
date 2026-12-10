@@ -92,6 +92,10 @@ try {
 $FlexIP = $Config.flex_host_ip
 $FlexToken = $Config.flex_access_token
 $DBConnectionString = $Config.sql_connection_string
+$SqlAuth = if ($Config.sql_auth) { "$($Config.sql_auth)" } else { "sql" }
+$ServiceUser = $Config.service_user
+$ServicePassword = $Config.service_password
+$AgentLocalSystem = [bool]$Config.agent_local_system
 $SilkAgentPath = $Config.agent_path
 $SilkVSSPath = $Config.vss_path
 $SDPId = $Config.sdp_id
@@ -114,6 +118,10 @@ Write-Host "  InstallAgent: $InstallAgent"
 Write-Host "  InstallVSS: $InstallVSS"
 Write-Host "  DirectoryToInstall: $DirectoryToInstall"
 Write-Host "  UpgradeMode: $UpgradeMode"
+Write-Host "  SqlAuth: $SqlAuth"
+if ($SqlAuth -eq "integrated") {
+    Write-Host "  ServiceUser: $ServiceUser"
+}
 
 
 if ($DebugPreference -eq 'Continue' -or $VerbosePreference -eq 'Continue') {
@@ -156,6 +164,8 @@ Set-Variable -Name IsDryRun -Value $DryRun.IsPresent -Scope Global
 Set-Variable -Name InstallAgent -Value $InstallAgent -Scope Global
 Set-Variable -Name InstallVSS -Value $InstallVSS -Scope Global
 Set-Variable -Name UpgradeMode -Value $UpgradeMode -Scope Global
+# read by Sanitize (orc_logging_on_host.ps1) to redact the service account password
+Set-Variable -Name ServicePassword -Value $ServicePassword -Scope Global
 Set-Variable -Name AgentInstallationLogPath -Scope Global
 Set-Variable -Name SVSSInstallationLogPath -Scope Global
 Set-Variable -Name HostID -Value "$(hostname)" -Scope Global
@@ -471,6 +481,135 @@ function StartProcessWithTimeout {
 }
 #endregion StartProcessWithTimeout
 
+#region QuoteInstallerValue
+function QuoteInstallerValue {
+    # Quotes a value for an agent installer option (NSIS GetOptions takes ' or ` quotes).
+    # Returns $null if the value contains both quote characters.
+    param (
+        [string]$Value
+    )
+    if (-not $Value.Contains("'")) {
+        return "'$Value'"
+    }
+    if (-not $Value.Contains('`')) {
+        return '`' + $Value + '`'
+    }
+    return $null
+}
+#endregion QuoteInstallerValue
+
+#region createIntegratedConnectionString
+function createIntegratedConnectionString {
+    <#
+    .SYNOPSIS
+        Builds the integrated security connection string, without testing it.
+
+    .DESCRIPTION
+        Keeps Server when the configuration sets it (sql_server); otherwise takes the first
+        endpoint found on the host (localhost first). The connection is not tested: this
+        session runs as the WinRM account, while the agent connects as its service account.
+    #>
+    param (
+        [string]$DBConnectionString
+    )
+
+    $params = [ordered]@{}
+    foreach ($part in ($DBConnectionString.Trim() -split ';')) {
+        if ($part.Trim()) {
+            $key, $value = $part -split '=', 2
+            $params[$key.Trim()] = $value.Trim()
+        }
+    }
+    $params['Integrated Security'] = 'true'
+    $params['Application Name'] = 'SilkAgent'
+
+    if (-not $params['Server']) {
+        $discoveredServers = @(GetMSSQLHostPorts)
+        if ($discoveredServers.Count -eq 0) {
+            ErrorMessage "No SQL Server instances discovered. Set sql_server in the configuration."
+            return $null
+        }
+        $ports = @($discoveredServers | ForEach-Object { ($_ -split ',')[-1] } | Select-Object -Unique)
+        if ($ports.Count -gt 1) {
+            WarningMessage "SQL Server listens on several ports ($($ports -join ', ')). Using $($discoveredServers[0]); set sql_server to pick another instance."
+        }
+        $params['Server'] = $discoveredServers[0]
+        InfoMessage "Discovered SQL Server endpoint: $($params['Server'])"
+    } elseif ($params['Server'] -notmatch '\\') {
+        # sql_server is not tested here (see above): warn when no SQL Server on this host listens on its port
+        $port = if ($params['Server'] -match ',\s*(\d+)\s*$') { $Matches[1] } else { '1433' }
+        $discoveredPorts = @(GetMSSQLHostPorts | ForEach-Object { ($_ -split ',')[-1].Trim() } | Select-Object -Unique)
+        if ($discoveredPorts.Count -gt 0 -and $discoveredPorts -notcontains $port) {
+            WarningMessage "sql_server '$($params['Server'])': no SQL Server on this host listens on port $port (found: $($discoveredPorts -join ', ')). The agent will connect to it as set; check sql_server."
+        }
+    }
+
+    $parts = $params.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }
+    return [string]::Join(';', $parts)
+}
+#endregion createIntegratedConnectionString
+
+#region WaitAgentServiceRunning
+function WaitAgentServiceRunning {
+    <#
+    .SYNOPSIS
+        Waits until the Silk-Agent service runs. Returns $null, or an error message.
+    #>
+    param (
+        [int]$TimeoutSeconds = 30
+    )
+    $serviceName = "Silk-Agent"
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    do {
+        $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+        if ($service -and $service.Status -eq 'Running') {
+            # the agent reports Running before it reads its config: it must still run a few seconds later
+            Start-Sleep -Seconds 5
+            $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+            if ($service -and $service.Status -eq 'Running') {
+                InfoMessage "Service $serviceName is running"
+                return $null
+            }
+        }
+        Start-Sleep -Seconds 2
+    } while ((Get-Date) -lt $deadline)
+
+    $status = if ($service) { $service.Status } else { "not installed" }
+    $message = "Service $serviceName is not running after install (status: $status)."
+    if ($SqlAuth -eq "integrated" -and "$ServiceUser".EndsWith('$')) {
+        $message += " Check that the gMSA $ServiceUser is installed on this host (Test-ADServiceAccount), is a local administrator, has the 'Log on as a service' right (local policy, or the GPO that sets it), and has a SQL Server login."
+    } elseif ($SqlAuth -eq "integrated") {
+        $message += " Check that the password of $ServiceUser is right (no leading or trailing spaces), and that it is a local administrator, has the 'Log on as a service' right, and has a SQL Server login."
+    }
+    ErrorMessage $message
+    return $message
+}
+#endregion WaitAgentServiceRunning
+
+#region GetAgentInstallerRefusal
+function GetAgentInstallerRefusal {
+    # Message for a non-zero agent installer exit code, with the "error:" lines of its install.log.
+    # Exit code 2: the installer refused (bad account form, wrong password, no logon right,
+    # SQL connection failed, gMSA not usable on this host) (a check before the service is replaced leaves it unchanged).
+    param (
+        [Parameter(Mandatory=$false)]
+        $ExitCode
+    )
+    $reasons = @()
+    if (Test-Path -Path $AgentInstallationLogPath) {
+        $reasons = @(Get-Content -Path $AgentInstallationLogPath |
+            Where-Object { $_ -match '(?i)\berror:' } |
+            ForEach-Object { $_.Trim() } |
+            Select-Object -Last 5)
+    }
+    $what = if ("$ExitCode" -eq "2") { "the agent installer refused the installation (exit code 2)" } else { "the agent installer failed with exit code $ExitCode" }
+    if ($reasons.Count -gt 0) {
+        return "Silk Node Agent: $what. $($reasons -join ' | ')"
+    }
+    return "Silk Node Agent: $what. See $AgentInstallationLogPath"
+}
+#endregion GetAgentInstallerRefusal
+
 #region InstallSilkNodeAgent
 function InstallSilkNodeAgent {
     param (
@@ -479,7 +618,10 @@ function InstallSilkNodeAgent {
         [string]$FlexIP,
         [string]$AgentToken,
         [string]$MountPointsDirectory,
-        [string]$InstallDir
+        [string]$InstallDir,
+        [string]$ServiceUser = "",
+        [string]$ServicePassword = "",
+        [bool]$LocalSystem = $false
     )
     InfoMessage "InstallSilkNodeAgent: executable $InstallerFilePath"
     # execute InstallerFilePath
@@ -501,6 +643,35 @@ function InstallSilkNodeAgent {
     if ($InstallDir -and $InstallDir.Trim() -ne "") {
         $arguments += "/Directory='$InstallDir\SilkAgent'"
     }
+
+    # Integrated security: the agent service runs as ServiceUser
+    if ($ServiceUser -and $ServiceUser.EndsWith('$')) {
+        # gMSA: no /ServicePassword; the installer checks the gMSA and "Log on as a service" (it does not grant it)
+        InfoMessage "Agent service account: gMSA $ServiceUser (integrated security)"
+        $arguments += @(
+            '/UseIntegratedSecurity',
+            "/ServiceUser='$ServiceUser'"
+        )
+    } elseif ($ServiceUser) {
+        $quotedPassword = QuoteInstallerValue -Value $ServicePassword
+        if (-not $ServicePassword -or -not $quotedPassword) {
+            return @{
+                Success = $false
+                Reason = "Error"
+                Message = "The service account password is empty or contains both ' and `` characters; the agent installer cannot take it"
+            }
+        }
+        InfoMessage "Agent service account: $ServiceUser (integrated security)"
+        $arguments += @(
+            '/UseIntegratedSecurity',
+            "/ServiceUser='$ServiceUser'",
+            "/ServicePassword=$quotedPassword"
+        )
+    } elseif ($LocalSystem) {
+        # SQL login: run the service as Local System, also when it ran as a user or gMSA before
+        InfoMessage "Agent service account: Local System"
+        $arguments += '/LocalSystem'
+    }
     DebugMessage "Arguments array: $($arguments -join ' ')"
 
     # Run installation with timeout
@@ -519,6 +690,7 @@ function InstallSilkNodeAgent {
             Message = switch ($installResult.Reason) {
                 "Timeout" { "Silk Node Agent installation timed out after $($installResult.TimeoutSeconds) seconds" }
                 "Error" { "Silk Node Agent installation failed with error: $($installResult.ErrorMessage)" }
+                "Completed" { GetAgentInstallerRefusal -ExitCode $installResult.ExitCode }
                 default { "Silk Node Agent installation failed" }
             }
         }
@@ -768,13 +940,22 @@ function setup_agent {
     }
     InfoMessage "Silk Node Agent installer found at $SilkAgentPath"
 
-    # Validate and create SQL Server connection string
-    $ConnectionString = createAndTestConnectionString -DBConnectionString $DBConnectionString
-    if (-not $ConnectionString) {
-        ErrorMessage "Failed to create and test connection string"
-        return "Unable to establish connection with any available SQL Server instance. Check SQL Server availability and credentials"
+    if ($SqlAuth -eq "integrated") {
+        # Integrated security: not tested here, this session runs as the WinRM account, not the service account
+        $ConnectionString = createIntegratedConnectionString -DBConnectionString $DBConnectionString
+        if (-not $ConnectionString) {
+            return "Unable to find a SQL Server instance on the host. Set sql_server in the configuration"
+        }
+        InfoMessage "Using integrated security connection string: $ConnectionString (service account $ServiceUser)"
+    } else {
+        # Validate and create SQL Server connection string
+        $ConnectionString = createAndTestConnectionString -DBConnectionString $DBConnectionString
+        if (-not $ConnectionString) {
+            ErrorMessage "Failed to create and test connection string"
+            return "Unable to establish connection with any available SQL Server instance. Check SQL Server availability and credentials"
+        }
+        InfoMessage "Successfully established SQL Server connection with connection string: $ConnectionString"
     }
-    InfoMessage "Successfully established SQL Server connection with connection string: $ConnectionString"
 
     # If dry run, skip actual installation
     if ($IsDryRun) {
@@ -795,7 +976,10 @@ function setup_agent {
                                         -FlexIP $FlexIP `
                                         -AgentToken $AgentToken `
                                         -MountPointsDirectory $MountPointsDirectory `
-                                        -InstallDir $DirectoryToInstall
+                                        -InstallDir $DirectoryToInstall `
+                                        -ServiceUser $(if ($SqlAuth -eq "integrated") { $ServiceUser } else { "" }) `
+                                        -ServicePassword $(if ($SqlAuth -eq "integrated") { $ServicePassword } else { "" }) `
+                                        -LocalSystem ($SqlAuth -ne "integrated" -and $AgentLocalSystem)
 
     # Print installation log immediately after installation attempt
     PrintAgentInstallationLog
@@ -803,6 +987,12 @@ function setup_agent {
     if (-not $installResult.Success) {
         ErrorMessage "Failed to install Silk Node Agent: $($installResult.Reason)"
         return $installResult.Message
+    }
+
+    # The installer does not check that the service started
+    $serviceError = WaitAgentServiceRunning
+    if ($serviceError) {
+        return $serviceError
     }
 
     InfoMessage "Silk Node Agent installation completed successfully"

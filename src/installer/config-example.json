@@ -19,6 +19,7 @@
       "sql_user": "sql_user",
       "sql_pass": "sql_pass",
       "sql_server": "host,port",
+      "sql_auth": "sql",
       "flex_host_ip": "flex_host_ip",
       "flex_user": "flex_user",
       "flex_pass": "flex_pass",
@@ -34,6 +35,12 @@
       "sql_user": "sql_user_1",
       "sql_pass": "sql_pass_1",
       "sql_server": "host_1,port_1"
+    },
+    {
+      "host_addr": "10.30.40.53",
+      "sql_auth": "integrated",
+      "service_user": "DOMAIN\\user",
+      "service_pass": "service_pass"
     },
     {
       "host_addr": "10.30.40.51",

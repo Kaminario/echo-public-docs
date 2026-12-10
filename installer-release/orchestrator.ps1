@@ -40,6 +40,25 @@
     auto tries HTTPS (port 5986) first and falls back to HTTP (port 5985), once per host.
     Over HTTPS the certificate checks are skipped, so self-signed listener certificates work.
     Overrides winrm_transport in the configuration file (common or per host; default auto).
+.PARAMETER GrantLogonRight
+    Integrated security (sql_auth integrated) only. Every run, -DryRun included, checks that
+    service_user is in the local Administrators group (directly or through a group; never
+    added by the orchestrator) and that it, or a group it is in, has "Log on as a service" on each host and is not in
+    "Deny log on as a service"; a host that fails is not installed. With this switch a missing
+    right is granted to service_user in local security policy, but only where no Group Policy
+    sets that right (a GPO would replace the local grant): there the host fails and the message
+    names the GPO to change. With -DryRun the grant is skipped and nothing is changed: the
+    hosts where a run without -DryRun would grant it are listed.
+.PARAMETER SkipAdminCheck
+    Integrated security only. A host where service_user is not seen in the local Administrators
+    group (directly or through a group) normally fails. With this switch it gets a warning and is
+    installed anyway: for a customer whose account has the access by another setup. If it does
+    not, the agent fails later (the service stops at start, or its first disk or VSS task fails).
+    The "Log on as a service" check still applies.
+.EXAMPLE
+    .\orchestrator.ps1 -ConfigPath "config.json" -DryRun -GrantLogonRight
+    Checks the hosts; the grant is skipped (nothing changes) and the hosts where it would be
+    granted are listed.
 .EXAMPLE
     .\orchestrator.ps1 -ConfigPath ".\config.json"
     Installs Silk Echo on hosts specified in the configuration file using default MaxConcurrency of 10.
@@ -83,7 +102,7 @@
     File Name      : orchestrator.ps1
     Author         : Ilya.Levin@Silk.US
     Organization   : Silk.us, Inc.
-    Version        : 0.1.18
+    Version        : 0.1.19
     Copyright      : Copyright (c) 2025 Silk Technologies, Inc.
                      This source code is licensed under the MIT license found in the
                      LICENSE file in the root directory of this source tree.
@@ -128,7 +147,11 @@ param (
     [switch]$Upgrade,
     [Parameter(Mandatory=$false, HelpMessage="WinRM transport: auto (HTTPS 5986 first, HTTP 5985 fallback), https or http. Overrides winrm_transport in the config file")]
     [ValidateSet('auto', 'https', 'http')]
-    [string]$WinRM
+    [string]$WinRM,
+    [Parameter(Mandatory=$false, HelpMessage="Integrated security: grant 'Log on as a service' to service_user on hosts where it is missing and no Group Policy sets that right")]
+    [switch]$GrantLogonRight,
+    [Parameter(Mandatory=$false, HelpMessage="Integrated security: install even where service_user is not seen in the local Administrators group (warning instead of failure)")]
+    [switch]$SkipAdminCheck
 )
 Write-Host @"
 Copyright (c) 2025 Silk Technologies, Inc.
@@ -153,14 +176,19 @@ if ($DebugPreference -eq 'Continue' -or $VerbosePreference -eq 'Continue') {
 # Constants
 #region orc_constants
 #region Constants
-Set-Variable -Name InstallerProduct -Value "0.1.18" -Option AllScope -Scope Script
+Set-Variable -Name InstallerProduct -Value "0.1.19" -Option AllScope -Scope Script
 Set-Variable -Name MessageCurrentObject -Value "Silk Echo Installer" -Option AllScope -Scope Script
 Set-Variable -Name ENUM_ACTIVE_DIRECTORY -Value "active_directory" -Option AllScope -Scope Script
 Set-Variable -Name ENUM_CREDENTIALS -Value "credentials" -Option AllScope -Scope Script
+# sql_auth: how the agent connects to SQL Server
+# sql = SQL login (sql_user / sql_pass); integrated = Windows integrated security,
+# the agent service runs as service_user (DOMAIN\user)
+Set-Variable -Name ENUM_SQL_AUTH_SQL -Value "sql" -Option AllScope -Scope Script
+Set-Variable -Name ENUM_SQL_AUTH_INTEGRATED -Value "integrated" -Option AllScope -Scope Script
 # Component versions and installer URLs
 #region orc_component_versions
 # Component versions - update these to lock specific releases
-Set-Variable -Name SilkAgentVersion -Value "v1.1.23" -Option AllScope -Scope Script
+Set-Variable -Name SilkAgentVersion -Value "v1.1.24" -Option AllScope -Scope Script
 Set-Variable -Name SvssVersion -Value "2.0.20" -Option AllScope -Scope Script
 # Installer URLs
 Set-Variable -Name SilkAgentURL -Value "https://storage.googleapis.com/silk-public-files/silk-agent-installer-$SilkAgentVersion.exe" -Option AllScope -Scope Script
@@ -486,11 +514,16 @@ function DisplayInstallationSummary {
     $successfulHosts = @($Hosts | Where-Object { $_.result.JobState -eq 'Success' }).Count
     $failedHosts = @($Hosts | Where-Object { $_.result.JobState -eq 'Failed' }).Count
     $hostsWithIssues = @($Hosts | Where-Object { $_.issues.Count -gt 0 }).Count
+    # left out before the install (connectivity, credentials, service account check): no install result
+    $notInstalledHosts = @($Hosts | Where-Object { $_.issues.Count -gt 0 -and -not $_.result }).Count
     InfoMessage "=============== INSTALLATION SUMMARY ==============="
     InfoMessage "Total hosts: $totalHosts"
     InfoMessage "Successful: $successfulHosts"
     InfoMessage "Failed: $failedHosts"
     InfoMessage "With issues: $hostsWithIssues"
+    if ($notInstalledHosts -gt 0) {
+        ErrorMessage "Not installed (left out before the install, see HOSTS WITH ISSUES): $notInstalledHosts"
+    }
     InfoMessage "=================================================="
 }
 #endregion HostsSummaryReport
@@ -917,11 +950,33 @@ function GenerateConfigTemplate {
     Write-Host "  - Provide a path (e.g., 'C:\CustomPath') to install components to a custom directory"
     $installDir = Read-Host "Target installation directory (press Enter for default)"
     $InstallToDirectory = $installDir.Trim()
-    $templateConfigJson = '{"installers":{"agent":{"path": ""},"vss": {"path": ""}},"common":{"install_agent":true,"install_vss":true,"install_to_directory":"","sdp_id":"sdp_id","sdp_user":"sdp_user","sdp_pass":"sdp_pass","sql_user":"sql_user","sql_pass":"sql_pass","sql_server":"host,port","flex_host_ip":"flex-ip","flex_user":"flex_user","flex_pass":"flex_pass","host_user":"host_user","host_pass":"host_pass","host_auth":"unset","winrm_transport":"auto","mount_points_directory":"C:\\MountPoints"},"hosts":[{"host_addr":"host_ip","sql_user":"sql_user_1","sql_pass":"sql_pass_1"},"host_ip","host_ip"]}'
+    Write-Host ""
+    Write-Host "How the agent connects to SQL Server:" -ForegroundColor Yellow
+    Write-Host "  - S: SQL login (sql_user / sql_pass)"
+    Write-Host "  - I: Windows integrated security; the agent service runs as a domain user or a gMSA (service_user)"
+    $sqlAuthAnswer = Read-Host "SQL authentication for the agent (S/i)"
+    $UseIntegrated = ($sqlAuthAnswer.Trim() -eq 'I' -or $sqlAuthAnswer.Trim() -eq 'i')
+    $templateConfigJson = '{"installers":{"agent":{"path": ""},"vss": {"path": ""}},"common":{"install_agent":true,"install_vss":true,"install_to_directory":"","sdp_id":"sdp_id","sdp_user":"sdp_user","sdp_pass":"sdp_pass","sql_auth":"sql","sql_user":"sql_user","sql_pass":"sql_pass","service_user":"","service_pass":"","sql_server":"localhost,1433","flex_host_ip":"flex-ip","flex_user":"flex_user","flex_pass":"flex_pass","host_user":"host_user","host_pass":"host_pass","host_auth":"unset","winrm_transport":"auto","mount_points_directory":"C:\\MountPoints"},"hosts":[{"host_addr":"host_ip","sql_user":"sql_user_1","sql_pass":"sql_pass_1"},"host_ip","host_ip"]}'
     # load template as json, make chages, and dump in a pretty way
     $ConfObj = $templateConfigJson | ConvertFrom-Json
     $ConfObj.common.install_vss = $InstallVSS
     $ConfObj.common.install_to_directory = $InstallToDirectory
+    if ($UseIntegrated) {
+        # the agent logs in to SQL Server as its service account: no SQL login in the config
+        $ConfObj.common.sql_auth = $ENUM_SQL_AUTH_INTEGRATED
+        $ConfObj.common.PSObject.Properties.Remove('sql_user')
+        $ConfObj.common.PSObject.Properties.Remove('sql_pass')
+        for ($i = 0; $i -lt $ConfObj.hosts.Count; $i++) {
+            if ($ConfObj.hosts[$i] -isnot [string]) {
+                $ConfObj.hosts[$i] = $ConfObj.hosts[$i].host_addr
+            }
+        }
+    } else {
+        # service_user / service_pass are used only with sql_auth integrated
+        $ConfObj.common.sql_auth = $ENUM_SQL_AUTH_SQL
+        $ConfObj.common.PSObject.Properties.Remove('service_user')
+        $ConfObj.common.PSObject.Properties.Remove('service_pass')
+    }
     if ($UseKerberos) {
         $ConfObj.common.host_auth = $ENUM_ACTIVE_DIRECTORY
         if ($ConfObj.common.PSObject.Properties['host_user']) {
@@ -956,7 +1011,12 @@ function GenerateConfigTemplate {
         Write-Host "Configuration template created successfully: $configPath" -ForegroundColor Green
         Write-Host ""
         Write-Host "Please edit the config.json file with your specific values." -ForegroundColor Yellow
-        Write-Host "- Update SQL credentials and mount point directories as needed"
+        if ($UseIntegrated) {
+            Write-Host "- Set service_user (DOMAIN\user, or DOMAIN\name`$ for a gMSA); leave service_pass empty to be asked, or for a gMSA"
+            Write-Host "- Create the SQL login [DOMAIN\name] FROM WINDOWS for the service account first (see readme, Database Authentication Modes)"
+        } else {
+            Write-Host "- Update SQL credentials and mount point directories as needed"
+        }
         Write-Host "- Add or remove hosts as required"
         Write-Host ""
     } catch {
@@ -1058,6 +1118,9 @@ function constructHosts {
         if ($hostObject.flex_pass) {
             $hostObject.flex_pass = ConvertTo-SecureString $hostObject.flex_pass -AsPlainText -Force
         }
+        if ($hostObject.service_pass) {
+            $hostObject.service_pass = ConvertTo-SecureString $hostObject.service_pass -AsPlainText -Force
+        }
         # Convert to boolean if host overrides with non-boolean value (inherited values are already boolean from common)
         if ($hostObject.install_agent -isnot [bool]) {
             $hostObject.install_agent = [bool]$hostObject.install_agent
@@ -1086,6 +1149,17 @@ function constructHosts {
         if (-not $hostObject.sql_pass) {
             Add-Member -InputObject $hostObject -MemberType NoteProperty -Name "sql_pass" -Value $null -Force
         }
+        # sql_auth: "sql" (default) or "integrated"; integrated needs service_user / service_pass
+        $sqlAuth = if ($hostObject.sql_auth) { "$($hostObject.sql_auth)".Trim().ToLower() } else { $ENUM_SQL_AUTH_SQL }
+        Add-Member -InputObject $hostObject -MemberType NoteProperty -Name "sql_auth" -Value $sqlAuth -Force
+        if (-not $hostObject.service_user) {
+            Add-Member -InputObject $hostObject -MemberType NoteProperty -Name "service_user" -Value $null -Force
+        }
+        if (-not $hostObject.service_pass) {
+            Add-Member -InputObject $hostObject -MemberType NoteProperty -Name "service_pass" -Value $null -Force
+        }
+        # service_credential: PSCredential built from service_user / service_pass, see UpdateHostSqlConnectionString
+        Add-Member -InputObject $hostObject -MemberType NoteProperty -Name "service_credential" -Value $null -Force
         # Initialize result field for storing job result after installation
         Add-Member -InputObject $hostObject -MemberType NoteProperty -Name "result" -Value $null -Force
         # WinRM transport picked by the connectivity check ('https' or 'http'), see orc_winrm.ps1
@@ -1093,6 +1167,39 @@ function constructHosts {
         $processedHosts += $hostObject
     }
     return $processedHosts
+}
+function IsGmsaAccount {
+    # A group managed service account name ends in $ (DOMAIN\name$); it has no password to pass
+    param (
+        [string]$UserName
+    )
+    return ([string]$UserName).Trim().EndsWith('$')
+}
+function testSqlAuthSettings {
+    # Checks sql_auth and, for integrated security, the service account name.
+    # Only the DOMAIN\user form is accepted: GA agent installers (v1.1.23 and older) handle no other form.
+    # A gMSA is DOMAIN\name$ (needs an agent installer with the "gmsa" feature, see TestAgentInstallerFeatures).
+    param (
+        [Parameter(Mandatory=$true)]
+        [PSObject]$HostInfo
+    )
+    $hostAddr = $HostInfo.host_addr
+    if ($HostInfo.sql_auth -ne $ENUM_SQL_AUTH_SQL -and $HostInfo.sql_auth -ne $ENUM_SQL_AUTH_INTEGRATED) {
+        ErrorMessage "Host '$hostAddr' has invalid sql_auth '$($HostInfo.sql_auth)'. Must be '$ENUM_SQL_AUTH_SQL' or '$ENUM_SQL_AUTH_INTEGRATED'."
+        return $false
+    }
+    if ($HostInfo.sql_auth -ne $ENUM_SQL_AUTH_INTEGRATED) {
+        return $true
+    }
+    if (-not $HostInfo.service_user) {
+        ErrorMessage "Host '$hostAddr' uses sql_auth '$ENUM_SQL_AUTH_INTEGRATED' but has no 'service_user'. Update the host or a common section."
+        return $false
+    }
+    if ("$($HostInfo.service_user)" -notmatch '^[^\\/@\s'']+\\[^\\/@\s'']+$') {
+        ErrorMessage "Host '$hostAddr' has service_user '$($HostInfo.service_user)'. Use the DOMAIN\user form (for example QALAB\silk, or QALAB\silk-gmsa$ for a gMSA); a UPN (user@domain) and an apostrophe in the name are not supported."
+        return $false
+    }
+    return $true
 }
 function ReadConfigFile {
     # read the configuration file passed as parameter to this scipt "-Config"
@@ -1114,7 +1221,10 @@ function ReadConfigFile {
     #     "sdp_pass": "sdp_pass",
     #     "sql_user": "sql_user",
     #     "sql_pass": "sql_pass",
-    #     "sql_server": "host,port",
+    #     "sql_server": "localhost,1433", // the agent connects on its own host; empty = discover
+    #     "sql_auth": "sql",           // optional: sql (default) or integrated
+    #     "service_user": "DOMAIN\\user", // integrated only: account the agent service runs as
+    #     "service_pass": "service_pass",  // integrated only: asked for when missing
     #     "flex_host_ip": "flex_host_ip",
     #     "flex_user": "flex_user",
     #     "flex_pass": "flex_pass",
@@ -1278,6 +1388,9 @@ function ReadConfigFile {
                 ErrorMessage "Host '$($hostInfo.host_addr)' has invalid flex_host_ip '$($hostInfo.flex_host_ip)'. Must be a valid IP address."
                 return $null
             }
+            if ($hostInfo.install_agent -and -not (testSqlAuthSettings -HostInfo $hostInfo)) {
+                return $null
+            }
         }
     }
     return $config
@@ -1296,7 +1409,11 @@ function ensureInstallerDefault {
         $url = $Config.installers.$InstallerName.url
         if (-not $url) { throw }
     } catch {
-        InfoMessage "$InstallerName installer URL missing. Using default: $DefaultUrl"
+        # installers.<name>.path takes precedence over the URL (EnsureLocalInstallers), so say nothing then
+        $path = if ($Config.installers -and $Config.installers.$InstallerName) { $Config.installers.$InstallerName.path } else { $null }
+        if (-not $path) {
+            InfoMessage "$InstallerName installer URL missing. Using default: $DefaultUrl"
+        }
         if (-not $Config.installers) { $Config | Add-Member -NotePropertyName "installers" -NotePropertyValue @{} -Force }
         if (-not $Config.installers.$InstallerName) { $Config.installers | Add-Member -NotePropertyName $InstallerName -NotePropertyValue @{} -Force }
         $Config.installers.$InstallerName | Add-Member -NotePropertyName "url" -NotePropertyValue $DefaultUrl -Force
@@ -1596,8 +1713,15 @@ function ValidateHostSQLCredentials {
     $goodHost = @($Config.hosts | Where-Object { $_.issues.Count -eq 0 })
     # Check if any hosts need Agent installation
     $hostsNeedingAgent = @($goodHost | Where-Object { $_.install_agent -eq $true })
+    # Integrated security: the agent connects as its service account, which the orchestrator
+    # cannot test over WinRM (that would test the WinRM account), so these hosts are not checked here
+    $integratedHosts = @($hostsNeedingAgent | Where-Object { $_.sql_auth -eq $ENUM_SQL_AUTH_INTEGRATED })
+    foreach ($hostInfo in $integratedHosts) {
+        InfoMessage "Host $($hostInfo.host_addr) uses integrated security (service account $($hostInfo.service_user)) - skipping SQL credential validation"
+    }
+    $hostsNeedingAgent = @($hostsNeedingAgent | Where-Object { $_.sql_auth -ne $ENUM_SQL_AUTH_INTEGRATED })
     if ($hostsNeedingAgent.Count -eq 0) {
-        InfoMessage "No hosts require Agent installation - skipping SQL credential validation"
+        InfoMessage "No hosts require SQL login validation - skipping SQL credential validation"
         return $true
     }
     InfoMessage "Validating SQL credentials for $($hostsNeedingAgent.Count) host(s)..."
@@ -1638,7 +1762,7 @@ function ValidateHostSQLCredentials {
         # If all hosts passed, we're done
         if ($hostsNeedingAgent.Count -eq 0) {
             # Generate comprehensive validation summary
-            $allHostsNeedingAgent = @($Config.hosts | Where-Object { $_.install_agent -eq $true })
+            $allHostsNeedingAgent = @($Config.hosts | Where-Object { $_.install_agent -eq $true -and $_.sql_auth -ne $ENUM_SQL_AUTH_INTEGRATED })
             $successfulHosts = @($allHostsNeedingAgent | Where-Object { $_.issues.Count -eq 0 })
             $failedHosts = @($allHostsNeedingAgent | Where-Object { $_.issues.Count -gt 0 })
             if ($failedHosts.Count -eq 0) {
@@ -1696,6 +1820,55 @@ function ValidateHostSQLCredentials {
     return $true
 }
 #endregion ValidateHostSQLCredentials
+#region UpdateHostServiceCredentials
+function UpdateHostServiceCredentials {
+    <#
+    .SYNOPSIS
+        Sets service_credential on integrated security hosts.
+    .DESCRIPTION
+        The agent service runs as service_user. A missing service_pass is asked for once per
+        service account and used for every host with that account; a gMSA (DOMAIN\name$)
+        gets an empty password. Nothing is checked here:
+        the agent installer checks the password, and the service start shows the rest.
+    #>
+    param (
+        [Parameter(Mandatory=$false)]
+        [Array]$HostEntries = @()
+    )
+    $promptedPasswords = @{}
+    foreach ($hostInfo in $HostEntries) {
+        $serviceUser = "$($hostInfo.service_user)"
+        if (IsGmsaAccount -UserName $serviceUser) {
+            # gMSA: Windows manages the password; the installer gets no /ServicePassword
+            $hostInfo.service_credential = New-Object System.Management.Automation.PSCredential($serviceUser, (New-Object System.Security.SecureString))
+            InfoMessage "Host $($hostInfo.host_addr): agent service will run as gMSA $serviceUser (integrated security, no password)"
+            continue
+        }
+        $servicePass = $hostInfo.service_pass
+        if (-not $servicePass) {
+            if (-not $promptedPasswords.ContainsKey($serviceUser)) {
+                WarningMessage "No service_pass for service account '$serviceUser'. Please enter its password."
+                $cred = Get-Credential -UserName $serviceUser -Message "Enter the password of the Silk Agent service account $serviceUser"
+                if (-not $cred -or $cred.Password.Length -eq 0) {
+                    ErrorMessage "No password provided for service account '$serviceUser'. Cannot proceed."
+                    return $false
+                }
+                if ($cred.UserName.TrimStart('\') -ne $serviceUser) {
+                    WarningMessage "The account was changed to '$($cred.UserName)' in the prompt; that is ignored: the service runs as '$serviceUser' (set service_user in the configuration to change it)."
+                }
+                $promptedPasswords[$serviceUser] = $cred.Password
+            }
+            $servicePass = $promptedPasswords[$serviceUser]
+        }
+        if ($servicePass -isnot [System.Security.SecureString]) {
+            $servicePass = ConvertTo-SecureString -String "$servicePass" -AsPlainText -Force
+        }
+        $hostInfo.service_credential = New-Object System.Management.Automation.PSCredential($serviceUser, $servicePass)
+        InfoMessage "Host $($hostInfo.host_addr): agent service will run as $serviceUser (integrated security)"
+    }
+    return $true
+}
+#endregion UpdateHostServiceCredentials
 #region UpdateHostSqlConnectionString
 function UpdateHostSqlConnectionString {
     param (
@@ -1715,9 +1888,15 @@ function UpdateHostSqlConnectionString {
         InfoMessage "No hosts require Agent installation - skipping SQL credential collection"
         return $true
     }
+    # Integrated security hosts need the service account password, not SQL credentials
+    $integratedHosts = @($hostsNeedingAgent | Where-Object { $_.sql_auth -eq $ENUM_SQL_AUTH_INTEGRATED })
+    if (-not (UpdateHostServiceCredentials -HostEntries $integratedHosts)) {
+        return $false
+    }
+    $hostsNeedingAgent = @($hostsNeedingAgent | Where-Object { $_.sql_auth -ne $ENUM_SQL_AUTH_INTEGRATED })
     # Check if any hosts requiring Agent are missing SQL credentials
     foreach ($hostInfo in $hostsNeedingAgent) {
-        DebugMessage "Checking host $($hostInfo.host_addr) - sql_user='$($hostInfo.sql_user)' sql_pass='$($hostInfo.sql_pass)'"
+        DebugMessage "Checking host $($hostInfo.host_addr) - sql_user='$($hostInfo.sql_user)'"
         if ([string]::IsNullOrEmpty($hostInfo.sql_user) -or [string]::IsNullOrEmpty($hostInfo.sql_pass)) {
             DebugMessage "Host $($hostInfo.host_addr) missing credentials, setting shouldPromptForCredentials=true"
             $shouldPromptForCredentials = $true
@@ -1740,7 +1919,7 @@ function UpdateHostSqlConnectionString {
         $defaultSqlPass = $credSQL.GetNetworkCredential().Password
         DebugMessage "Applying credentials to hosts with missing sql_user or sql_pass"
         # Apply credentials to all hosts that are missing either username or password
-        foreach ($hostInfo in $Config.hosts) {
+        foreach ($hostInfo in $hostsNeedingAgent) {
             if ([string]::IsNullOrEmpty($hostInfo.sql_user) -or [string]::IsNullOrEmpty($hostInfo.sql_pass)) {
                 DebugMessage "Updating both sql_user and sql_pass for host $($hostInfo.host_addr)"
                 $hostInfo.sql_user = $defaultSqlUser
@@ -1750,16 +1929,23 @@ function UpdateHostSqlConnectionString {
     }
     foreach ($hostInfo in $Config.hosts) {
         # Build connection string parameters
-        $hostSqlPass = if ($hostInfo.sql_pass -is [System.Security.SecureString]) {
-            DebugMessage "Retrieving SQL password for host $($hostInfo.host_addr)"
-            ConvertSecureStringToPlainText -SecureString $hostInfo.sql_pass
+        if ($hostInfo.sql_auth -eq $ENUM_SQL_AUTH_INTEGRATED) {
+            $connectionParams = @{
+                'Integrated Security' = 'true'
+                'Application Name' = 'SilkAgent'
+            }
         } else {
-            $hostInfo.sql_pass
-        }
-        $connectionParams = @{
-            'User ID' = $hostInfo.sql_user
-            'Password' = $hostSqlPass
-            'Application Name' = 'SilkAgent'
+            $hostSqlPass = if ($hostInfo.sql_pass -is [System.Security.SecureString]) {
+                DebugMessage "Retrieving SQL password for host $($hostInfo.host_addr)"
+                ConvertSecureStringToPlainText -SecureString $hostInfo.sql_pass
+            } else {
+                $hostInfo.sql_pass
+            }
+            $connectionParams = @{
+                'User ID' = $hostInfo.sql_user
+                'Password' = $hostSqlPass
+                'Application Name' = 'SilkAgent'
+            }
         }
         # Add SQL Server parameter if specified (bypasses endpoint discovery)
         if ($hostInfo.sql_server) {
@@ -1785,6 +1971,385 @@ function UpdateHostSqlConnectionString {
 #endregion UpdateHostSqlConnectionString
 #endregion SQL
 #endregion orc_mssql
+#region orc_logon_right
+#region LogonRight
+# "Log on as a service" for the agent's service account (sql_auth integrated).
+# The orchestrator never grants it by default: it checks each host, and fails the host when the
+# right is missing or denied. With -GrantLogonRight it grants the right locally, but only where no
+# Group Policy sets that right (a GPO replaces the local list at its next refresh, so a local grant
+# would not last); there the host fails and the message names the GPO to change.
+# Runs on the target host over WinRM (Windows PowerShell 5.1). Returns
+# @{ Status; Message; Gpo; Via }. Status: ok, granted, would_grant, missing, missing_gpo,
+# missing_unknown_gpo, denied, error.
+$script:LogonRightRemoteScript = {
+param($ServiceUser, $Grant, $DryRun)
+# Runs on the target host (Windows PowerShell 5.1, as the orchestrator's admin account).
+# Checks that ServiceUser, or a group it is in, holds "Log on as a service" and is not in
+# "Deny log on as a service"; tells whether a GPO sets those rights; grants the right locally
+# only when Grant is set, DryRun is not, and no GPO sets it.
+$ErrorActionPreference = 'Stop'
+$result = @{ Status = 'error'; Message = ''; Gpo = ''; Via = ''; Admin = 'unknown'; AdminVia = ''; GroupError = '' }
+function SidName($sid) {
+    try { return (New-Object System.Security.Principal.SecurityIdentifier($sid)).Translate([System.Security.Principal.NTAccount]).Value } catch { return $sid }
+}
+try {
+    # 1. the account and the groups it is in (Authz; over WinRM the domain usually refuses it: then only the account itself is checked)
+    try {
+        $accountSid = (New-Object System.Security.Principal.NTAccount($ServiceUser)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+    } catch {
+        $result.Message = "cannot resolve $ServiceUser on this host: $($_.Exception.Message)"
+        return $result
+    }
+    # groups Windows would put in the account's logon token (Authz, as the agent installer does); this works
+    # where the session can ask the domain (locally, ssh), usually not over WinRM (no credentials to pass on)
+    $authzSource = @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+public static class SilkAuthzGroups {
+    [StructLayout(LayoutKind.Sequential)] struct LUID { public uint Low; public int High; }
+    [StructLayout(LayoutKind.Sequential)] struct SID_AND_ATTRIBUTES { public IntPtr Sid; public uint Attributes; }
+    [DllImport("authz.dll", SetLastError = true)] static extern bool AuthzInitializeResourceManager(int flags, IntPtr a, IntPtr b, IntPtr c, string name, out IntPtr rm);
+    [DllImport("authz.dll", SetLastError = true)] static extern bool AuthzInitializeContextFromSid(int flags, byte[] sid, IntPtr rm, IntPtr exp, LUID id, IntPtr args, out IntPtr ctx);
+    [DllImport("authz.dll", SetLastError = true)] static extern bool AuthzGetInformationFromContext(IntPtr ctx, int infoClass, int size, out int needed, IntPtr buf);
+    [DllImport("authz.dll")] static extern bool AuthzFreeContext(IntPtr ctx);
+    [DllImport("authz.dll")] static extern bool AuthzFreeResourceManager(IntPtr rm);
+    [StructLayout(LayoutKind.Sequential)] struct LSA_UNICODE_STRING { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+    [StructLayout(LayoutKind.Sequential)] struct LSA_OBJECT_ATTRIBUTES { public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public uint Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService; }
+    [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr system, ref LSA_OBJECT_ATTRIBUTES attrs, uint access, out IntPtr policy);
+    [DllImport("advapi32.dll")] static extern uint LsaEnumerateAccountsWithUserRight(IntPtr policy, ref LSA_UNICODE_STRING right, out IntPtr buffer, out uint count);
+    [DllImport("advapi32.dll")] static extern uint LsaAddAccountRights(IntPtr policy, byte[] sid, LSA_UNICODE_STRING[] rights, uint count);
+    [DllImport("advapi32.dll")] static extern uint LsaFreeMemory(IntPtr buffer);
+    [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr policy);
+    [DllImport("advapi32.dll")] static extern int LsaNtStatusToWinError(uint status);
+    static LSA_UNICODE_STRING Str(string s) {
+        LSA_UNICODE_STRING u = new LSA_UNICODE_STRING();
+        u.Buffer = Marshal.StringToHGlobalUni(s);
+        u.Length = (ushort)(s.Length * 2);
+        u.MaximumLength = (ushort)(s.Length * 2 + 2);
+        return u;
+    }
+    static IntPtr Open(uint access) {
+        LSA_OBJECT_ATTRIBUTES a = new LSA_OBJECT_ATTRIBUTES();
+        a.Length = Marshal.SizeOf(typeof(LSA_OBJECT_ATTRIBUTES));
+        IntPtr policy;
+        uint st = LsaOpenPolicy(IntPtr.Zero, ref a, access, out policy);
+        if (st != 0) throw new Win32Exception(LsaNtStatusToWinError(st));
+        return policy;
+    }
+    // accounts holding a user right now (local policy plus what Group Policy applied)
+    public static string[] Holders(string right) {
+        IntPtr policy = Open(0x800 | 0x1);
+        LSA_UNICODE_STRING r = Str(right);
+        try {
+            IntPtr buf; uint count;
+            uint st = LsaEnumerateAccountsWithUserRight(policy, ref r, out buf, out count);
+            if (st == 0x8000001A) return new string[0]; // STATUS_NO_MORE_ENTRIES: nobody holds it
+            if (st != 0) throw new Win32Exception(LsaNtStatusToWinError(st));
+            try {
+                List<string> list = new List<string>();
+                for (int i = 0; i < count; i++) {
+                    list.Add(new SecurityIdentifier(Marshal.ReadIntPtr(buf, i * IntPtr.Size)).Value);
+                }
+                return list.ToArray();
+            } finally { LsaFreeMemory(buf); }
+        } finally { Marshal.FreeHGlobal(r.Buffer); LsaClose(policy); }
+    }
+    public static void Grant(string sidString, string right) {
+        SecurityIdentifier sid = new SecurityIdentifier(sidString);
+        byte[] bin = new byte[sid.BinaryLength];
+        sid.GetBinaryForm(bin, 0);
+        IntPtr policy = Open(0x10 | 0x800);
+        LSA_UNICODE_STRING[] r = new LSA_UNICODE_STRING[] { Str(right) };
+        try {
+            uint st = LsaAddAccountRights(policy, bin, r, 1);
+            if (st != 0) throw new Win32Exception(LsaNtStatusToWinError(st));
+        } finally { Marshal.FreeHGlobal(r[0].Buffer); LsaClose(policy); }
+    }
+    public static string[] Get(string sidString) {
+        SecurityIdentifier sid = new SecurityIdentifier(sidString);
+        byte[] bin = new byte[sid.BinaryLength];
+        sid.GetBinaryForm(bin, 0);
+        IntPtr rm;
+        if (!AuthzInitializeResourceManager(1, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, null, out rm)) throw new Win32Exception();
+        try {
+            IntPtr ctx;
+            if (!AuthzInitializeContextFromSid(0, bin, rm, IntPtr.Zero, new LUID(), IntPtr.Zero, out ctx)) throw new Win32Exception();
+            try {
+                int size;
+                AuthzGetInformationFromContext(ctx, 2, 0, out size, IntPtr.Zero);
+                IntPtr buf = Marshal.AllocHGlobal(size);
+                try {
+                    if (!AuthzGetInformationFromContext(ctx, 2, size, out size, buf)) throw new Win32Exception();
+                    int count = Marshal.ReadInt32(buf);
+                    int step = Marshal.SizeOf(typeof(SID_AND_ATTRIBUTES));
+                    List<string> list = new List<string>();
+                    for (int i = 0; i < count; i++) {
+                        SID_AND_ATTRIBUTES sa = (SID_AND_ATTRIBUTES)Marshal.PtrToStructure(IntPtr.Add(buf, IntPtr.Size + i * step), typeof(SID_AND_ATTRIBUTES));
+                        list.Add(new SecurityIdentifier(sa.Sid).Value);
+                    }
+                    return list.ToArray();
+                } finally { Marshal.FreeHGlobal(buf); }
+            } finally { AuthzFreeContext(ctx); }
+        } finally { AuthzFreeResourceManager(rm); }
+    }
+}
+'@
+    if (-not ('SilkAuthzGroups' -as [type])) {
+        Add-Type -TypeDefinition $authzSource
+    }
+    $groupSids = @()
+    $groupsKnown = $false
+    $groupError = ''
+    try {
+        $groupSids = @([SilkAuthzGroups]::Get($accountSid) | Where-Object { $_ -ne $accountSid })
+        $groupsKnown = $true
+    } catch {
+        $groupError = $_.Exception.Message; if (-not $groupError) { $groupError = $_.Exception.GetType().Name }; $result.GroupError = $groupError
+    }
+    $holderSids = @($accountSid) + $groupSids
+    if ($ServiceUser.EndsWith('$')) {
+        # the service control manager adds NT SERVICE\ALL SERVICES to a managed service account's
+        # service logon (not to a user's), and that SID holds the right by default
+        $holderSids += 'S-1-5-80-0'
+    }
+    # local Administrators membership (the agent brings disks online, mounts them, runs VSS and
+    # rewrites its config in Program Files): the token groups include the local groups, nested
+    # domain groups too; without them only a direct member of the group can be seen
+    if ($groupsKnown) {
+        if ($groupSids -contains 'S-1-5-32-544') { $result.Admin = 'yes' } else { $result.Admin = 'no' }
+    } else {
+        try {
+            $direct = @(([ADSI]'WinNT://./Administrators,group').psbase.Invoke('Members') | ForEach-Object {
+                $bytes = $_.GetType().InvokeMember('objectSid', 'GetProperty', $null, $_, $null)
+                (New-Object System.Security.Principal.SecurityIdentifier($bytes, 0)).Value })
+            if ($direct -contains $accountSid) { $result.Admin = 'yes'; $result.AdminVia = 'direct member' }
+        } catch { }
+    }
+    # 2. does a GPO set the rights? (RSoP of the last policy refresh)
+    $gpoNames = @{}
+    $rsopKnown = $true
+    try {
+        $gpos = @(Get-CimInstance -Namespace root\rsop\computer -ClassName RSOP_GPO -ErrorAction Stop)
+        foreach ($g in $gpos) { $gpoNames[$g.id] = $g.name }
+        $gpoRights = @(Get-CimInstance -Namespace root\rsop\computer -ClassName RSOP_UserPrivilegeRight -ErrorAction Stop |
+            Where-Object { $_.precedence -eq 1 -and $_.UserRight -in 'SeServiceLogonRight', 'SeDenyServiceLogonRight' })
+    } catch {
+        $rsopKnown = $false
+        $gpoRights = @()
+    }
+    $gpoAllow = $gpoRights | Where-Object { $_.UserRight -eq 'SeServiceLogonRight' } | Select-Object -First 1
+    $gpoDeny = $gpoRights | Where-Object { $_.UserRight -eq 'SeDenyServiceLogonRight' } | Select-Object -First 1
+    $allowGpoName = if ($gpoAllow) { $n = $gpoNames[$gpoAllow.GPOID]; if ($n) { $n } else { $gpoAllow.GPOID } } else { '' }
+    $denyGpoName = if ($gpoDeny) { $n = $gpoNames[$gpoDeny.GPOID]; if ($n) { $n } else { $gpoDeny.GPOID } } else { '' }
+    # 3. effective rights
+    $allowSids = @([SilkAuthzGroups]::Holders('SeServiceLogonRight'))
+    $denySids = @([SilkAuthzGroups]::Holders('SeDenyServiceLogonRight'))
+    $denied = @($holderSids | Where-Object { $denySids -contains $_ })
+    if ($denied.Count -gt 0) {
+        $result.Status = 'denied'
+        $result.Via = (($denied | ForEach-Object { SidName $_ }) -join ', ')
+        $result.Gpo = $denyGpoName
+        return $result
+    }
+    $held = @($holderSids | Where-Object { $allowSids -contains $_ })
+    if ($held.Count -gt 0) {
+        $result.Status = 'ok'
+        $result.Via = (($held | ForEach-Object { SidName $_ }) -join ', ')
+        $result.Gpo = $allowGpoName
+        return $result
+    }
+    if (-not $groupsKnown) {
+        $result.Message = "cannot read the groups of $ServiceUser on this host ($groupError); it is not listed in 'Log on as a service' itself"
+    }
+    if ($gpoAllow) {
+        $result.Status = 'missing_gpo'
+        $result.Gpo = $allowGpoName
+        return $result
+    }
+    if (-not $rsopKnown) {
+        $result.Status = 'missing_unknown_gpo'
+        return $result
+    }
+    if (-not $Grant) {
+        $result.Status = 'missing'
+        return $result
+    }
+    if ($DryRun) {
+        $result.Status = 'would_grant'
+        return $result
+    }
+    # 4. grant locally (LsaAddAccountRights, as services.msc does), then read it back
+    try {
+        [SilkAuthzGroups]::Grant($accountSid, 'SeServiceLogonRight')
+    } catch {
+        $result.Message = "granting 'Log on as a service' to $ServiceUser failed: $($_.Exception.Message)"
+        return $result
+    }
+    if (@([SilkAuthzGroups]::Holders('SeServiceLogonRight')) -contains $accountSid) {
+        $result.Status = 'granted'
+        $result.Via = $ServiceUser
+    } else {
+        $result.Message = "granted 'Log on as a service' to $ServiceUser, but it is not listed afterwards"
+    }
+    return $result
+} catch {
+    $result.Status = 'error'
+    $result.Message = "$($_.Exception.Message)"
+    return $result
+}
+}
+function GetLogonRightIssue {
+    # Message for a host whose check did not pass, or $null when it passed.
+    param ([string]$ServiceUser, $Result)
+    $right = '"Log on as a service"'
+    $groupsNote = if ($Result.Message) { " ($($Result.Message))" } else { '' }
+    # the host reads the account's groups with a Kerberos ticket it may have cached for hours
+    $staleNote = " If a group that holds the right got the account only recently, run 'klist -li 0x3e7 purge' on the host and check again."
+    switch ($Result.Status) {
+        'ok'          { return $null }
+        'granted'     { return $null }
+        'would_grant' { return $null }
+        'missing' {
+            return "$ServiceUser lacks $right on this host$groupsNote`: add it, or a group it is in, to that right (local security policy), or rerun with -GrantLogonRight to let the orchestrator grant it on this host.$staleNote"
+        }
+        'missing_gpo' {
+            return "$ServiceUser lacks $right on this host$groupsNote, and Group Policy '$($Result.Gpo)' sets that right, so a local grant would be replaced at the next policy refresh and -GrantLogonRight does not grant it. Ask the AD administrator to add $ServiceUser, or a group it is in, to $right in that GPO (Computer Configuration > Policies > Windows Settings > Security Settings > Local Policies > User Rights Assignment), then run 'gpupdate /force' on the host.$staleNote"
+        }
+        'missing_unknown_gpo' {
+            return "$ServiceUser lacks $right on this host$groupsNote, and the host's Group Policy result (RSoP) cannot be read, so the orchestrator cannot tell whether a GPO sets that right and does not grant it: add it in local security policy, or in the GPO that sets it"
+        }
+        'denied' {
+            $where = if ($Result.Gpo) { "Group Policy '$($Result.Gpo)'" } else { 'local security policy, or the Group Policy that sets it' }
+            return "$ServiceUser is in `"Deny log on as a service`" on this host (via $($Result.Via)): remove it, or the group, from that right ($where)"
+        }
+        default {
+            return "cannot check $right for $ServiceUser on this host: $($Result.Message)"
+        }
+    }
+}
+function GetLocalAdminIssue {
+    # Message for a host where the service account is not, or cannot be confirmed as, a local
+    # administrator, or $null when it is one.
+    param ([string]$ServiceUser, $Result)
+    $fix = "Add-LocalGroupMember -Group Administrators -Member '$ServiceUser'"
+    switch ($Result.Admin) {
+        'yes' { return $null }
+        'no' {
+            return "$ServiceUser is not in the local Administrators group on this host, directly or through a group: the agent needs it to bring disks online, mount them, run VSS and write its configuration. Add it ($fix), or a group it is in, then run again"
+        }
+        default {
+            if ($Result.Status -eq 'error') { return $null }  # the logon right check already failed this host
+            return "cannot confirm that $ServiceUser is in the local Administrators group on this host: it is not a direct member and its groups could not be read ($($Result.GroupError)). The agent needs local admin; add it directly ($fix) and run again, or, if you checked that it is an administrator through a group, run again with -SkipAdminCheck"
+        }
+    }
+}
+function TestServiceLogonRight {
+    <#
+    .SYNOPSIS
+        Checks "Log on as a service" for the service account on every integrated security host.
+    .DESCRIPTION
+        Adds an issue to each host where the right is missing or denied, so it is not installed.
+        With -Grant (the -GrantLogonRight switch) a missing right is granted where no GPO sets it;
+        with -DryRun nothing is changed and such a host is reported as "would grant".
+    #>
+    param (
+        [Parameter(Mandatory=$true)]
+        [PSCustomObject]$Config,
+        [Parameter(Mandatory=$false)]
+        [bool]$Grant = $false,
+        [Parameter(Mandatory=$false)]
+        [bool]$DryRun = $false,
+        [Parameter(Mandatory=$false)]
+        [bool]$SkipAdminCheck = $false,
+        [Parameter(Mandatory=$false)]
+        [int]$MaxConcurrency = 10
+    )
+    $hosts = @($Config.hosts | Where-Object {
+        $_.issues.Count -eq 0 -and $_.install_agent -eq $true -and $_.sql_auth -eq $ENUM_SQL_AUTH_INTEGRATED })
+    if ($hosts.Count -eq 0) {
+        return
+    }
+    $grantNote = if ($Grant -and $DryRun) { ' (-GrantLogonRight is skipped in DryRun: nothing is granted)' } elseif ($Grant) { ' (-GrantLogonRight: grant it where no GPO sets it)' } else { '' }
+    InfoMessage "Checking local Administrators membership and 'Log on as a service' for the agent service account on $($hosts.Count) host(s)$grantNote..."
+    $jobScript = {
+        param($HostInfo, $RemoteScriptText, $Grant, $DryRun)
+        try {
+            $remoteParams = NewWinRMParams -HostInfo $HostInfo
+            $r = Invoke-Command @remoteParams -ScriptBlock ([ScriptBlock]::Create($RemoteScriptText)) `
+                                -ArgumentList "$($HostInfo.service_user)", $Grant, $DryRun -ErrorAction Stop
+            return @{ Status = $r.Status; Message = $r.Message; Gpo = $r.Gpo; Via = $r.Via; Admin = $r.Admin; AdminVia = $r.AdminVia; GroupError = $r.GroupError }
+        } catch {
+            return @{ Status = 'error'; Message = "remote check failed: $($_.Exception.Message)"; Gpo = ''; Via = ''; Admin = 'unknown'; AdminVia = '' }
+        }
+    }
+    $resultProcessor = {
+        param($JobInfo)
+        $job = $JobInfo.Job
+        $hostInfo = $JobInfo.Item
+        $serviceUser = "$($hostInfo.service_user)"
+        $result = if ($job.State -eq 'Completed') { Receive-Job -Job $job } else { $null }
+        if (-not $result) {
+            $stdErrOut = Receive-Job -Job $job -ErrorAction SilentlyContinue | Out-String
+            $result = @{ Status = 'error'; Message = "check job $($job.State). $stdErrOut"; Gpo = ''; Via = ''; Admin = 'unknown'; AdminVia = '' }
+        }
+        switch ($result.Status) {
+            'ok'          { InfoMessage "Host $($hostInfo.host_addr): $serviceUser has 'Log on as a service' (via $($result.Via))$(if ($result.Gpo) { ", set by Group Policy '$($result.Gpo)'" })" }
+            'granted'     { ImportantMessage "Host $($hostInfo.host_addr): granted 'Log on as a service' to $serviceUser (local security policy; no GPO sets that right)" }
+            'would_grant' {
+                ImportantMessage "Host $($hostInfo.host_addr): DryRun: -GrantLogonRight skipped, nothing changed. $serviceUser lacks 'Log on as a service'; a run without -DryRun grants it (no GPO sets that right)"
+                Add-Member -InputObject $hostInfo -MemberType NoteProperty -Name "logon_right_pending" -Value $true -Force
+            }
+        }
+        if ($result.Admin -eq 'yes') {
+            InfoMessage "Host $($hostInfo.host_addr): $serviceUser is a local administrator$(if ($result.AdminVia) { " ($($result.AdminVia))" })"
+        }
+        $adminIssue = GetLocalAdminIssue -ServiceUser $serviceUser -Result $result
+        if ($adminIssue -and $SkipAdminCheck) {
+            # the customer says the account has the access by another setup: install anyway;
+            # the agent fails at start or at its first disk or VSS task if it does not
+            WarningMessage "Host $($hostInfo.host_addr): -SkipAdminCheck: installing anyway, although: $adminIssue"
+            Add-Member -InputObject $hostInfo -MemberType NoteProperty -Name "admin_check_skipped" -Value $true -Force
+            $adminIssue = $null
+        }
+        foreach ($issue in @($adminIssue, (GetLogonRightIssue -ServiceUser $serviceUser -Result $result))) {
+            if ($issue) {
+                ErrorMessage "Host $($hostInfo.host_addr): $issue"
+                $hostInfo.issues += $issue
+            }
+        }
+        Remove-Job -Job $job -Force
+    }
+    $remoteText = $script:LogonRightRemoteScript.ToString()
+    $jobScriptWithArgs = {
+        param($hostInfo)
+        & ([ScriptBlock]::Create($using:jobScript)) $hostInfo $using:remoteText $using:Grant $using:DryRun
+    }
+    Start-BatchJobProcessor -Items $hosts -JobScriptBlock $jobScriptWithArgs -ResultProcessor $resultProcessor -MaxConcurrency $MaxConcurrency -JobDescription "ServiceAccountCheck"
+    $failed = @($hosts | Where-Object { $_.issues.Count -gt 0 })
+    if ($failed.Count -gt 0) {
+        ErrorMessage "SERVICE ACCOUNT CHECK FAILED on $($failed.Count) of $($hosts.Count) host(s): they will NOT be installed. Fix the account on each host as described above and run again:"
+        foreach ($h in $failed) {
+            ErrorMessage "  - $($h.host_addr) ($($h.service_user)): $($h.issues -join ' | ')"
+        }
+    } else {
+        $skipped = @($hosts | Where-Object { $_.admin_check_skipped })
+        $pending = @($hosts | Where-Object { $_.logon_right_pending })
+        if ($skipped.Count -gt 0) {
+            WarningMessage "Service account check passed on all $($hosts.Count) host(s), but local administrator is NOT confirmed on $($skipped.Count) (-SkipAdminCheck): $(($skipped | ForEach-Object { $_.host_addr }) -join ', ')"
+        }
+        if ($pending.Count -gt 0) {
+            WarningMessage "DryRun: 'Log on as a service' is still missing on $($pending.Count) host(s); a run with -GrantLogonRight and without -DryRun grants it: $(($pending | ForEach-Object { $_.host_addr }) -join ', ')"
+        }
+        if ($skipped.Count -eq 0 -and $pending.Count -eq 0) {
+            ImportantMessage "Service account check passed on all $($hosts.Count) host(s): local administrator and 'Log on as a service'."
+        }
+    }
+}
+#endregion LogonRight
+#endregion orc_logon_right
 # UpdateSDPCredentials, GetSDPInfo
 #region orc_sdp
 #region SDP
@@ -1937,6 +2502,61 @@ function GetSDPInfo {
 # EnsureLocalInstallers, UploadInstallersToHosts
 #region orc_uploader
 #region InstallerUploader
+#region GetAgentInstallerFeatures
+function GetAgentInstallerFeatures {
+    # Features an agent installer declares in its version info: Comments = "features: a, b, c".
+    # GA installers (v1.1.23, v1.2.13 and older) declare no features; only the feature list counts, not the version.
+    param (
+        [string]$InstallerPath
+    )
+    if (-not $InstallerPath -or -not (Test-Path $InstallerPath)) {
+        return @()
+    }
+    $comments = "$((Get-Item -Path $InstallerPath).VersionInfo.Comments)"
+    if ($comments -notmatch '(?i)features:\s*(.*)$') {
+        return @()
+    }
+    return @($Matches[1] -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { $_.ToLower() })
+}
+#endregion GetAgentInstallerFeatures
+#region TestAgentInstallerFeatures
+function TestAgentInstallerFeatures {
+    <#
+    .SYNOPSIS
+        Stops before any host is touched if the config needs a feature the agent installer lacks.
+    .DESCRIPTION
+        A gMSA service account (service_user ending in $) needs an installer with the "gmsa" feature.
+        A SQL login or a domain user with a password works with every installer.
+        Also sets agent_local_system on each host: true for SQL login hosts when the installer has
+        the "local-system" feature, so /LocalSystem moves a host that ran as a user or gMSA back
+        to Local System. Older installers keep the existing service account.
+    #>
+    param (
+        [Parameter(Mandatory=$true)]
+        [PSCustomObject]$Config,
+        [string]$AgentInstallerPath
+    )
+    $features = GetAgentInstallerFeatures -InstallerPath $AgentInstallerPath
+    InfoMessage "Agent installer features: $(if ($features) { $features -join ', ' } else { 'none declared' })"
+    $hasLocalSystem = $features -contains 'local-system'
+    foreach ($hostInfo in @($Config.hosts)) {
+        $isSqlLogin = $hostInfo.sql_auth -ne $ENUM_SQL_AUTH_INTEGRATED
+        Add-Member -InputObject $hostInfo -MemberType NoteProperty -Name 'agent_local_system' -Value ($hasLocalSystem -and $isSqlLogin) -Force
+    }
+    $gmsaHosts = @($Config.hosts | Where-Object {
+        $_.install_agent -and $_.sql_auth -eq $ENUM_SQL_AUTH_INTEGRATED -and (IsGmsaAccount -UserName $_.service_user)
+    })
+    if ($gmsaHosts.Count -eq 0) {
+        return $true
+    }
+    if ($features -contains 'gmsa') {
+        return $true
+    }
+    $hostList = ($gmsaHosts | ForEach-Object { "$($_.host_addr) ($($_.service_user))" }) -join ', '
+    ErrorMessage "Agent installer '$AgentInstallerPath' does not support a gMSA service account (hosts: $hostList). Use an agent installer with gMSA support, or a domain user with a password."
+    return $false
+}
+#endregion TestAgentInstallerFeatures
 #region EnsureLocalInstallers
 function EnsureLocalInstallers {
     param (
@@ -2362,6 +2982,10 @@ function StartBatchInstallation {
             DebugMessageIJS "Using Flex IP: $($hostInfo.flex_host_ip)"
             DebugMessageIJS "Using Flex Token: [REDACTED]"
             DebugMessageIJS "Using SQL Connection String: [REDACTED]"
+            DebugMessageIJS "Using SQL authentication: $($hostInfo.sql_auth)"
+            if ($hostInfo.service_credential) {
+                DebugMessageIJS "Using service account: $($hostInfo.service_credential.UserName)"
+            }
             DebugMessageIJS "Using agent path: $agentPath"
             DebugMessageIJS "Using VSS path: $vssPath"
             DebugMessageIJS "Using SDP ID: $($hostInfo.sdp_id)"
@@ -2408,6 +3032,9 @@ function StartBatchInstallation {
                 flex_host_ip = $hostInfo.flex_host_ip
                 flex_access_token = $hostInfo.flex_access_token
                 sql_connection_string = $hostInfo.sql_connection_string
+                sql_auth = $hostInfo.sql_auth
+                service_user = if ($hostInfo.service_credential) { $hostInfo.service_credential.UserName } else { $null }
+                service_password = if ($hostInfo.service_credential) { $hostInfo.service_credential.GetNetworkCredential().Password } else { $null }
                 agent_path = $agentPath
                 vss_path = $vssPath
                 sdp_id = $hostInfo.sdp_id
@@ -2420,6 +3047,7 @@ function StartBatchInstallation {
                 install_agent = $hostInfo.install_agent
                 install_vss = $hostInfo.install_vss
                 upgrade_mode = $hostInfo.upgrade_mode
+                agent_local_system = [bool]$hostInfo.agent_local_system
             }
             # Skip validation in upgrade mode - only installer paths are needed
             if ($hostInfo.upgrade_mode) {
@@ -2436,6 +3064,13 @@ function StartBatchInstallation {
                 # Validate required fields based on what's being installed
                 if ($hostInfo.install_agent) {
                     $agentFields = @('flex_host_ip', 'flex_access_token', 'sql_connection_string', 'agent_path')
+                    if ($hostInfo.sql_auth -eq 'integrated') {
+                        $agentFields += 'service_user'
+                        # a gMSA (name ends in $) has no password
+                        if (-not "$($installConfig['service_user'])".EndsWith('$')) {
+                            $agentFields += 'service_password'
+                        }
+                    }
                     foreach ($field in $agentFields) {
                         if ($null -eq $installConfig[$field] -or $installConfig[$field] -eq '') {
                             ErrorMessageIJS "Required field for agent installation '$field' is null or empty"
@@ -2606,9 +3241,14 @@ function SaveInstallationResults {
         # Display short summary to console
         DisplayInstallationSummary -Hosts $Config.hosts
         InfoMessage ""
+        $notInstalled = @($Config.hosts | Where-Object { $_.issues.Count -gt 0 -and -not $_.result })
         if ($script:NumOfFailedHosts -gt 0) {
             ErrorMessage "Installation failed on $script:NumOfFailedHosts host(s). Check the logs for details."
-        } else {
+        }
+        if ($notInstalled.Count -gt 0) {
+            ErrorMessage "$($notInstalled.Count) host(s) were NOT installed, they were left out before the install: $(($notInstalled | ForEach-Object { $_.host_addr }) -join ', ')"
+        }
+        if ($script:NumOfFailedHosts -eq 0 -and $notInstalled.Count -eq 0) {
             InfoMessage "Installation completed successfully on all hosts."
         }
         InfoMessage "Completed hosts saved to: $ProcessedHostsPath"
@@ -3552,6 +4192,10 @@ function MainOrchestrator {
         ErrorMessage "Failed to ensure installer files are available. Cannot proceed with installation."
         return
     }
+    # A gMSA service account needs an agent installer that supports it; check before touching any host
+    if (-not $Upgrade.IsPresent -and -not (TestAgentInstallerFeatures -Config $config -AgentInstallerPath $localInstallerPaths['agent'])) {
+        return
+    }
     $failedHosts = EnsureHostsConnectivity -hostEntries $config.hosts
     if ($failedHosts.Count -eq 0) {
         ImportantMessage "Hosts connectivity check succeeded."
@@ -3588,6 +4232,8 @@ function MainOrchestrator {
             ErrorMessage "SQL credential validation failed. Cannot proceed with installation."
             return
         }
+        # Integrated security: the service account needs "Log on as a service" on each host
+        TestServiceLogonRight -Config $config -Grant $GrantLogonRight.IsPresent -DryRun $DryRun.IsPresent -SkipAdminCheck $SkipAdminCheck.IsPresent -MaxConcurrency $script:MaxConcurrency
         # Login to Silk Flex and get the token
         $flexToken = UpdateFlexAuthToken -Config $config
         # Get and validate SDP credentials
@@ -3595,7 +4241,7 @@ function MainOrchestrator {
         # Only process hosts without issues for installation
         $hostsWithoutIssues = @($config.hosts | Where-Object { $_.issues.Count -eq 0 })
         if ($hostsWithoutIssues.Count -eq 0) {
-            ErrorMessage "No valid hosts remaining after connectivity validation. Cannot proceed."
+            ErrorMessage "No host left to install: all $($config.hosts.Count) host(s) were NOT installed, they were left out before the install (see HOSTS WITH ISSUES): $(($config.hosts | ForEach-Object { $_.host_addr }) -join ', ')"
             return
         }
     }
@@ -3851,6 +4497,10 @@ try {
 $FlexIP = $Config.flex_host_ip
 $FlexToken = $Config.flex_access_token
 $DBConnectionString = $Config.sql_connection_string
+$SqlAuth = if ($Config.sql_auth) { "$($Config.sql_auth)" } else { "sql" }
+$ServiceUser = $Config.service_user
+$ServicePassword = $Config.service_password
+$AgentLocalSystem = [bool]$Config.agent_local_system
 $SilkAgentPath = $Config.agent_path
 $SilkVSSPath = $Config.vss_path
 $SDPId = $Config.sdp_id
@@ -3872,6 +4522,10 @@ Write-Host "  InstallAgent: $InstallAgent"
 Write-Host "  InstallVSS: $InstallVSS"
 Write-Host "  DirectoryToInstall: $DirectoryToInstall"
 Write-Host "  UpgradeMode: $UpgradeMode"
+Write-Host "  SqlAuth: $SqlAuth"
+if ($SqlAuth -eq "integrated") {
+    Write-Host "  ServiceUser: $ServiceUser"
+}
 if ($DebugPreference -eq 'Continue' -or $VerbosePreference -eq 'Continue') {
     Write-Host "Debug and Verbose output enabled."
     $DebugPreference = 'Continue'
@@ -3895,7 +4549,13 @@ function Sanitize {
         [string]$Text
     )
     # Reduct password from text, sometimes text contains connection string with password
-    $ReductedText = $Text -replace '(?i)(?<=Password=)[^; ]+', '[reducted]'
+    # The agent service account password first (integrated security): it may contain
+    # spaces or semicolons, which the Password= pattern below stops at
+    $ReductedText = $Text
+    if ($Global:ServicePassword -and $Global:ServicePassword.Length -gt 0) {
+        $ReductedText = $ReductedText -replace [regex]::Escape($Global:ServicePassword), '[reducted]'
+    }
+    $ReductedText = $ReductedText -replace '(?i)(?<=Password=)[^; ]+', '[reducted]'
     $ReductedText = $ReductedText -replace '(?i)(?<=Token=)[^; ]+', '[reducted]'
     # Replace the value of the $FlexToken variable with '[reducted]' only if it exists and is not empty
     if ($Global:FlexToken -and $Global:FlexToken.Length -gt 0) {
@@ -4192,6 +4852,8 @@ Set-Variable -Name IsDryRun -Value $DryRun.IsPresent -Scope Global
 Set-Variable -Name InstallAgent -Value $InstallAgent -Scope Global
 Set-Variable -Name InstallVSS -Value $InstallVSS -Scope Global
 Set-Variable -Name UpgradeMode -Value $UpgradeMode -Scope Global
+# read by Sanitize (orc_logging_on_host.ps1) to redact the service account password
+Set-Variable -Name ServicePassword -Value $ServicePassword -Scope Global
 Set-Variable -Name AgentInstallationLogPath -Scope Global
 Set-Variable -Name SVSSInstallationLogPath -Scope Global
 Set-Variable -Name HostID -Value "$(hostname)" -Scope Global
@@ -4464,6 +5126,126 @@ function StartProcessWithTimeout {
     }
 }
 #endregion StartProcessWithTimeout
+#region QuoteInstallerValue
+function QuoteInstallerValue {
+    # Quotes a value for an agent installer option (NSIS GetOptions takes ' or ` quotes).
+    # Returns $null if the value contains both quote characters.
+    param (
+        [string]$Value
+    )
+    if (-not $Value.Contains("'")) {
+        return "'$Value'"
+    }
+    if (-not $Value.Contains('`')) {
+        return '`' + $Value + '`'
+    }
+    return $null
+}
+#endregion QuoteInstallerValue
+#region createIntegratedConnectionString
+function createIntegratedConnectionString {
+    <#
+    .SYNOPSIS
+        Builds the integrated security connection string, without testing it.
+    .DESCRIPTION
+        Keeps Server when the configuration sets it (sql_server); otherwise takes the first
+        endpoint found on the host (localhost first). The connection is not tested: this
+        session runs as the WinRM account, while the agent connects as its service account.
+    #>
+    param (
+        [string]$DBConnectionString
+    )
+    $params = [ordered]@{}
+    foreach ($part in ($DBConnectionString.Trim() -split ';')) {
+        if ($part.Trim()) {
+            $key, $value = $part -split '=', 2
+            $params[$key.Trim()] = $value.Trim()
+        }
+    }
+    $params['Integrated Security'] = 'true'
+    $params['Application Name'] = 'SilkAgent'
+    if (-not $params['Server']) {
+        $discoveredServers = @(GetMSSQLHostPorts)
+        if ($discoveredServers.Count -eq 0) {
+            ErrorMessage "No SQL Server instances discovered. Set sql_server in the configuration."
+            return $null
+        }
+        $ports = @($discoveredServers | ForEach-Object { ($_ -split ',')[-1] } | Select-Object -Unique)
+        if ($ports.Count -gt 1) {
+            WarningMessage "SQL Server listens on several ports ($($ports -join ', ')). Using $($discoveredServers[0]); set sql_server to pick another instance."
+        }
+        $params['Server'] = $discoveredServers[0]
+        InfoMessage "Discovered SQL Server endpoint: $($params['Server'])"
+    } elseif ($params['Server'] -notmatch '\\') {
+        # sql_server is not tested here (see above): warn when no SQL Server on this host listens on its port
+        $port = if ($params['Server'] -match ',\s*(\d+)\s*$') { $Matches[1] } else { '1433' }
+        $discoveredPorts = @(GetMSSQLHostPorts | ForEach-Object { ($_ -split ',')[-1].Trim() } | Select-Object -Unique)
+        if ($discoveredPorts.Count -gt 0 -and $discoveredPorts -notcontains $port) {
+            WarningMessage "sql_server '$($params['Server'])': no SQL Server on this host listens on port $port (found: $($discoveredPorts -join ', ')). The agent will connect to it as set; check sql_server."
+        }
+    }
+    $parts = $params.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }
+    return [string]::Join(';', $parts)
+}
+#endregion createIntegratedConnectionString
+#region WaitAgentServiceRunning
+function WaitAgentServiceRunning {
+    <#
+    .SYNOPSIS
+        Waits until the Silk-Agent service runs. Returns $null, or an error message.
+    #>
+    param (
+        [int]$TimeoutSeconds = 30
+    )
+    $serviceName = "Silk-Agent"
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    do {
+        $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+        if ($service -and $service.Status -eq 'Running') {
+            # the agent reports Running before it reads its config: it must still run a few seconds later
+            Start-Sleep -Seconds 5
+            $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+            if ($service -and $service.Status -eq 'Running') {
+                InfoMessage "Service $serviceName is running"
+                return $null
+            }
+        }
+        Start-Sleep -Seconds 2
+    } while ((Get-Date) -lt $deadline)
+    $status = if ($service) { $service.Status } else { "not installed" }
+    $message = "Service $serviceName is not running after install (status: $status)."
+    if ($SqlAuth -eq "integrated" -and "$ServiceUser".EndsWith('$')) {
+        $message += " Check that the gMSA $ServiceUser is installed on this host (Test-ADServiceAccount), is a local administrator, has the 'Log on as a service' right (local policy, or the GPO that sets it), and has a SQL Server login."
+    } elseif ($SqlAuth -eq "integrated") {
+        $message += " Check that the password of $ServiceUser is right (no leading or trailing spaces), and that it is a local administrator, has the 'Log on as a service' right, and has a SQL Server login."
+    }
+    ErrorMessage $message
+    return $message
+}
+#endregion WaitAgentServiceRunning
+#region GetAgentInstallerRefusal
+function GetAgentInstallerRefusal {
+    # Message for a non-zero agent installer exit code, with the "error:" lines of its install.log.
+    # Exit code 2: the installer refused (bad account form, wrong password, no logon right,
+    # SQL connection failed, gMSA not usable on this host) (a check before the service is replaced leaves it unchanged).
+    param (
+        [Parameter(Mandatory=$false)]
+        $ExitCode
+    )
+    $reasons = @()
+    if (Test-Path -Path $AgentInstallationLogPath) {
+        $reasons = @(Get-Content -Path $AgentInstallationLogPath |
+            Where-Object { $_ -match '(?i)\berror:' } |
+            ForEach-Object { $_.Trim() } |
+            Select-Object -Last 5)
+    }
+    $what = if ("$ExitCode" -eq "2") { "the agent installer refused the installation (exit code 2)" } else { "the agent installer failed with exit code $ExitCode" }
+    if ($reasons.Count -gt 0) {
+        return "Silk Node Agent: $what. $($reasons -join ' | ')"
+    }
+    return "Silk Node Agent: $what. See $AgentInstallationLogPath"
+}
+#endregion GetAgentInstallerRefusal
 #region InstallSilkNodeAgent
 function InstallSilkNodeAgent {
     param (
@@ -4472,7 +5254,10 @@ function InstallSilkNodeAgent {
         [string]$FlexIP,
         [string]$AgentToken,
         [string]$MountPointsDirectory,
-        [string]$InstallDir
+        [string]$InstallDir,
+        [string]$ServiceUser = "",
+        [string]$ServicePassword = "",
+        [bool]$LocalSystem = $false
     )
     InfoMessage "InstallSilkNodeAgent: executable $InstallerFilePath"
     # execute InstallerFilePath
@@ -4493,6 +5278,34 @@ function InstallSilkNodeAgent {
     if ($InstallDir -and $InstallDir.Trim() -ne "") {
         $arguments += "/Directory='$InstallDir\SilkAgent'"
     }
+    # Integrated security: the agent service runs as ServiceUser
+    if ($ServiceUser -and $ServiceUser.EndsWith('$')) {
+        # gMSA: no /ServicePassword; the installer checks the gMSA and "Log on as a service" (it does not grant it)
+        InfoMessage "Agent service account: gMSA $ServiceUser (integrated security)"
+        $arguments += @(
+            '/UseIntegratedSecurity',
+            "/ServiceUser='$ServiceUser'"
+        )
+    } elseif ($ServiceUser) {
+        $quotedPassword = QuoteInstallerValue -Value $ServicePassword
+        if (-not $ServicePassword -or -not $quotedPassword) {
+            return @{
+                Success = $false
+                Reason = "Error"
+                Message = "The service account password is empty or contains both ' and `` characters; the agent installer cannot take it"
+            }
+        }
+        InfoMessage "Agent service account: $ServiceUser (integrated security)"
+        $arguments += @(
+            '/UseIntegratedSecurity',
+            "/ServiceUser='$ServiceUser'",
+            "/ServicePassword=$quotedPassword"
+        )
+    } elseif ($LocalSystem) {
+        # SQL login: run the service as Local System, also when it ran as a user or gMSA before
+        InfoMessage "Agent service account: Local System"
+        $arguments += '/LocalSystem'
+    }
     DebugMessage "Arguments array: $($arguments -join ' ')"
     # Run installation with timeout
     $installResult = StartProcessWithTimeout `
@@ -4509,6 +5322,7 @@ function InstallSilkNodeAgent {
             Message = switch ($installResult.Reason) {
                 "Timeout" { "Silk Node Agent installation timed out after $($installResult.TimeoutSeconds) seconds" }
                 "Error" { "Silk Node Agent installation failed with error: $($installResult.ErrorMessage)" }
+                "Completed" { GetAgentInstallerRefusal -ExitCode $installResult.ExitCode }
                 default { "Silk Node Agent installation failed" }
             }
         }
@@ -4729,13 +5543,22 @@ function setup_agent {
         return "Unable to find Silk Node Agent installer at $SilkAgentPath"
     }
     InfoMessage "Silk Node Agent installer found at $SilkAgentPath"
-    # Validate and create SQL Server connection string
-    $ConnectionString = createAndTestConnectionString -DBConnectionString $DBConnectionString
-    if (-not $ConnectionString) {
-        ErrorMessage "Failed to create and test connection string"
-        return "Unable to establish connection with any available SQL Server instance. Check SQL Server availability and credentials"
+    if ($SqlAuth -eq "integrated") {
+        # Integrated security: not tested here, this session runs as the WinRM account, not the service account
+        $ConnectionString = createIntegratedConnectionString -DBConnectionString $DBConnectionString
+        if (-not $ConnectionString) {
+            return "Unable to find a SQL Server instance on the host. Set sql_server in the configuration"
+        }
+        InfoMessage "Using integrated security connection string: $ConnectionString (service account $ServiceUser)"
+    } else {
+        # Validate and create SQL Server connection string
+        $ConnectionString = createAndTestConnectionString -DBConnectionString $DBConnectionString
+        if (-not $ConnectionString) {
+            ErrorMessage "Failed to create and test connection string"
+            return "Unable to establish connection with any available SQL Server instance. Check SQL Server availability and credentials"
+        }
+        InfoMessage "Successfully established SQL Server connection with connection string: $ConnectionString"
     }
-    InfoMessage "Successfully established SQL Server connection with connection string: $ConnectionString"
     # If dry run, skip actual installation
     if ($IsDryRun) {
         InfoMessage "Dry run mode enabled. Skipping Silk Node Agent installation."
@@ -4753,12 +5576,20 @@ function setup_agent {
                                         -FlexIP $FlexIP `
                                         -AgentToken $AgentToken `
                                         -MountPointsDirectory $MountPointsDirectory `
-                                        -InstallDir $DirectoryToInstall
+                                        -InstallDir $DirectoryToInstall `
+                                        -ServiceUser $(if ($SqlAuth -eq "integrated") { $ServiceUser } else { "" }) `
+                                        -ServicePassword $(if ($SqlAuth -eq "integrated") { $ServicePassword } else { "" }) `
+                                        -LocalSystem ($SqlAuth -ne "integrated" -and $AgentLocalSystem)
     # Print installation log immediately after installation attempt
     PrintAgentInstallationLog
     if (-not $installResult.Success) {
         ErrorMessage "Failed to install Silk Node Agent: $($installResult.Reason)"
         return $installResult.Message
+    }
+    # The installer does not check that the service started
+    $serviceError = WaitAgentServiceRunning
+    if ($serviceError) {
+        return $serviceError
     }
     InfoMessage "Silk Node Agent installation completed successfully"
     return $null

@@ -250,12 +250,17 @@ function DisplayInstallationSummary {
     $successfulHosts = @($Hosts | Where-Object { $_.result.JobState -eq 'Success' }).Count
     $failedHosts = @($Hosts | Where-Object { $_.result.JobState -eq 'Failed' }).Count
     $hostsWithIssues = @($Hosts | Where-Object { $_.issues.Count -gt 0 }).Count
+    # left out before the install (connectivity, credentials, service account check): no install result
+    $notInstalledHosts = @($Hosts | Where-Object { $_.issues.Count -gt 0 -and -not $_.result }).Count
 
     InfoMessage "=============== INSTALLATION SUMMARY ==============="
     InfoMessage "Total hosts: $totalHosts"
     InfoMessage "Successful: $successfulHosts"
     InfoMessage "Failed: $failedHosts"
     InfoMessage "With issues: $hostsWithIssues"
+    if ($notInstalledHosts -gt 0) {
+        ErrorMessage "Not installed (left out before the install, see HOSTS WITH ISSUES): $notInstalledHosts"
+    }
     InfoMessage "=================================================="
 }
 #endregion HostsSummaryReport

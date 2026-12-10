@@ -33,13 +33,17 @@
 - `EnsureLocalInstallers`: Downloads/locates installer files locally
 - `downloadInstaller`: Downloads files with caching support
 - `UploadInstallersToHosts`: Uploads installers in parallel batches
+- `GetAgentInstallerFeatures`: Reads `features: ...` from the agent installer's version info (Comments)
+- `TestAgentInstallerFeatures`: Stops before any host is touched if a gMSA is configured and the agent installer lacks `gmsa`; sets `agent_local_system` on `sql` hosts when the installer has `local-system` (the host script then passes `/LocalSystem`)
 - `processUploadJobResult`: Processes upload results, updates host objects
 
 ### **orc_config.ps1** - Configuration Processing
 - `GenerateConfigTemplate`: Interactive configuration template creation
 - `constructHosts`: Merges common config with individual host entries
 - `ReadConfigFile`: Validates and parses JSON configuration
+- `testSqlAuthSettings`: Checks `sql_auth`; for `integrated`, `service_user` must be `DOMAIN\user`
 - `ensureInstallerDefault`: Sets default installer URLs
+- `IsGmsaAccount`: True when a service account name ends in `$` (gMSA)
 
 ### **orc_logging.ps1** - Centralized Logging
 - `LogTimeStamp`: Formatted timestamp generation
@@ -55,7 +59,20 @@
 - `GetSDPInfo`: Retrieves SDP information
 
 ### **orc_mssql.ps1** - SQL Server Integration
-- `UpdateHostSqlConnectionString`: Creates SQL connection strings
+- `UpdateHostSqlConnectionString`: Creates SQL connection strings (SQL login, or `Integrated Security=true` for `sql_auth` integrated)
+- `UpdateHostServiceCredentials`: Sets `service_credential` for integrated security hosts; asks for a missing `service_pass`
+- `ValidateHostSQLCredentials`: Tests the SQL login on each host; skips integrated security hosts
+
+### **orc_logon_right.ps1** - Service Account Check (integrated security)
+- `TestServiceLogonRight`: Before install, on each integrated host: the service account must be in local Administrators and hold "Log on as a service"; grants the right with `-GrantLogonRight` where no GPO sets it (not in `-DryRun`); `-SkipAdminCheck` turns the admin failure into a warning. Failing hosts get `issues` and are not installed
+- `$script:LogonRightRemoteScript`: Runs on the host: account groups (Authz, only where the session can read them), right holders (LSA), GPO (RSoP), grant
+- `GetLogonRightIssue`, `GetLocalAdminIssue`: Error texts with the fix
+
+### **orc_host_installer.ps1** - Runs on each host (helpers for integrated security)
+- `QuoteInstallerValue`: Quotes a value for an NSIS installer argument
+- `createIntegratedConnectionString`: Integrated security connection string; discovers the server when `sql_server` is empty, warns when no local SQL Server listens on its port
+- `WaitAgentServiceRunning`: After install, the service must run (twice, 5 s apart) within 30 s; otherwise a hint for the account
+- `GetAgentInstallerRefusal`: Error text for a non-zero installer exit code, with the `error:` lines of its install.log
 
 ### **orc_web_client.ps1** - HTTP Client
 - `CallSelfCertEndpoint`, `CallSDPApi`, `CallFlexApi`: REST API calls

@@ -35,13 +35,37 @@ function GenerateConfigTemplate {
     $installDir = Read-Host "Target installation directory (press Enter for default)"
     $InstallToDirectory = $installDir.Trim()
 
-    $templateConfigJson = '{"installers":{"agent":{"path": ""},"vss": {"path": ""}},"common":{"install_agent":true,"install_vss":true,"install_to_directory":"","sdp_id":"sdp_id","sdp_user":"sdp_user","sdp_pass":"sdp_pass","sql_user":"sql_user","sql_pass":"sql_pass","sql_server":"host,port","flex_host_ip":"flex-ip","flex_user":"flex_user","flex_pass":"flex_pass","host_user":"host_user","host_pass":"host_pass","host_auth":"unset","winrm_transport":"auto","mount_points_directory":"C:\\MountPoints"},"hosts":[{"host_addr":"host_ip","sql_user":"sql_user_1","sql_pass":"sql_pass_1"},"host_ip","host_ip"]}'
+    Write-Host ""
+    Write-Host "How the agent connects to SQL Server:" -ForegroundColor Yellow
+    Write-Host "  - S: SQL login (sql_user / sql_pass)"
+    Write-Host "  - I: Windows integrated security; the agent service runs as a domain user or a gMSA (service_user)"
+    $sqlAuthAnswer = Read-Host "SQL authentication for the agent (S/i)"
+    $UseIntegrated = ($sqlAuthAnswer.Trim() -eq 'I' -or $sqlAuthAnswer.Trim() -eq 'i')
+
+    $templateConfigJson = '{"installers":{"agent":{"path": ""},"vss": {"path": ""}},"common":{"install_agent":true,"install_vss":true,"install_to_directory":"","sdp_id":"sdp_id","sdp_user":"sdp_user","sdp_pass":"sdp_pass","sql_auth":"sql","sql_user":"sql_user","sql_pass":"sql_pass","service_user":"","service_pass":"","sql_server":"localhost,1433","flex_host_ip":"flex-ip","flex_user":"flex_user","flex_pass":"flex_pass","host_user":"host_user","host_pass":"host_pass","host_auth":"unset","winrm_transport":"auto","mount_points_directory":"C:\\MountPoints"},"hosts":[{"host_addr":"host_ip","sql_user":"sql_user_1","sql_pass":"sql_pass_1"},"host_ip","host_ip"]}'
 
     # load template as json, make chages, and dump in a pretty way
     $ConfObj = $templateConfigJson | ConvertFrom-Json
 
     $ConfObj.common.install_vss = $InstallVSS
     $ConfObj.common.install_to_directory = $InstallToDirectory
+
+    if ($UseIntegrated) {
+        # the agent logs in to SQL Server as its service account: no SQL login in the config
+        $ConfObj.common.sql_auth = $ENUM_SQL_AUTH_INTEGRATED
+        $ConfObj.common.PSObject.Properties.Remove('sql_user')
+        $ConfObj.common.PSObject.Properties.Remove('sql_pass')
+        for ($i = 0; $i -lt $ConfObj.hosts.Count; $i++) {
+            if ($ConfObj.hosts[$i] -isnot [string]) {
+                $ConfObj.hosts[$i] = $ConfObj.hosts[$i].host_addr
+            }
+        }
+    } else {
+        # service_user / service_pass are used only with sql_auth integrated
+        $ConfObj.common.sql_auth = $ENUM_SQL_AUTH_SQL
+        $ConfObj.common.PSObject.Properties.Remove('service_user')
+        $ConfObj.common.PSObject.Properties.Remove('service_pass')
+    }
 
     if ($UseKerberos) {
         $ConfObj.common.host_auth = $ENUM_ACTIVE_DIRECTORY
@@ -80,7 +104,12 @@ function GenerateConfigTemplate {
         Write-Host "Configuration template created successfully: $configPath" -ForegroundColor Green
         Write-Host ""
         Write-Host "Please edit the config.json file with your specific values." -ForegroundColor Yellow
-        Write-Host "- Update SQL credentials and mount point directories as needed"
+        if ($UseIntegrated) {
+            Write-Host "- Set service_user (DOMAIN\user, or DOMAIN\name`$ for a gMSA); leave service_pass empty to be asked, or for a gMSA"
+            Write-Host "- Create the SQL login [DOMAIN\name] FROM WINDOWS for the service account first (see readme, Database Authentication Modes)"
+        } else {
+            Write-Host "- Update SQL credentials and mount point directories as needed"
+        }
         Write-Host "- Add or remove hosts as required"
         Write-Host ""
     } catch {
@@ -198,6 +227,9 @@ function constructHosts {
         if ($hostObject.flex_pass) {
             $hostObject.flex_pass = ConvertTo-SecureString $hostObject.flex_pass -AsPlainText -Force
         }
+        if ($hostObject.service_pass) {
+            $hostObject.service_pass = ConvertTo-SecureString $hostObject.service_pass -AsPlainText -Force
+        }
 
         # Convert to boolean if host overrides with non-boolean value (inherited values are already boolean from common)
         if ($hostObject.install_agent -isnot [bool]) {
@@ -236,6 +268,18 @@ function constructHosts {
             Add-Member -InputObject $hostObject -MemberType NoteProperty -Name "sql_pass" -Value $null -Force
         }
 
+        # sql_auth: "sql" (default) or "integrated"; integrated needs service_user / service_pass
+        $sqlAuth = if ($hostObject.sql_auth) { "$($hostObject.sql_auth)".Trim().ToLower() } else { $ENUM_SQL_AUTH_SQL }
+        Add-Member -InputObject $hostObject -MemberType NoteProperty -Name "sql_auth" -Value $sqlAuth -Force
+        if (-not $hostObject.service_user) {
+            Add-Member -InputObject $hostObject -MemberType NoteProperty -Name "service_user" -Value $null -Force
+        }
+        if (-not $hostObject.service_pass) {
+            Add-Member -InputObject $hostObject -MemberType NoteProperty -Name "service_pass" -Value $null -Force
+        }
+        # service_credential: PSCredential built from service_user / service_pass, see UpdateHostSqlConnectionString
+        Add-Member -InputObject $hostObject -MemberType NoteProperty -Name "service_credential" -Value $null -Force
+
         # Initialize result field for storing job result after installation
         Add-Member -InputObject $hostObject -MemberType NoteProperty -Name "result" -Value $null -Force
 
@@ -245,6 +289,41 @@ function constructHosts {
         $processedHosts += $hostObject
     }
     return $processedHosts
+}
+
+function IsGmsaAccount {
+    # A group managed service account name ends in $ (DOMAIN\name$); it has no password to pass
+    param (
+        [string]$UserName
+    )
+    return ([string]$UserName).Trim().EndsWith('$')
+}
+
+function testSqlAuthSettings {
+    # Checks sql_auth and, for integrated security, the service account name.
+    # Only the DOMAIN\user form is accepted: GA agent installers (v1.1.23 and older) handle no other form.
+    # A gMSA is DOMAIN\name$ (needs an agent installer with the "gmsa" feature, see TestAgentInstallerFeatures).
+    param (
+        [Parameter(Mandatory=$true)]
+        [PSObject]$HostInfo
+    )
+    $hostAddr = $HostInfo.host_addr
+    if ($HostInfo.sql_auth -ne $ENUM_SQL_AUTH_SQL -and $HostInfo.sql_auth -ne $ENUM_SQL_AUTH_INTEGRATED) {
+        ErrorMessage "Host '$hostAddr' has invalid sql_auth '$($HostInfo.sql_auth)'. Must be '$ENUM_SQL_AUTH_SQL' or '$ENUM_SQL_AUTH_INTEGRATED'."
+        return $false
+    }
+    if ($HostInfo.sql_auth -ne $ENUM_SQL_AUTH_INTEGRATED) {
+        return $true
+    }
+    if (-not $HostInfo.service_user) {
+        ErrorMessage "Host '$hostAddr' uses sql_auth '$ENUM_SQL_AUTH_INTEGRATED' but has no 'service_user'. Update the host or a common section."
+        return $false
+    }
+    if ("$($HostInfo.service_user)" -notmatch '^[^\\/@\s'']+\\[^\\/@\s'']+$') {
+        ErrorMessage "Host '$hostAddr' has service_user '$($HostInfo.service_user)'. Use the DOMAIN\user form (for example QALAB\silk, or QALAB\silk-gmsa$ for a gMSA); a UPN (user@domain) and an apostrophe in the name are not supported."
+        return $false
+    }
+    return $true
 }
 
 function ReadConfigFile {
@@ -267,7 +346,10 @@ function ReadConfigFile {
     #     "sdp_pass": "sdp_pass",
     #     "sql_user": "sql_user",
     #     "sql_pass": "sql_pass",
-    #     "sql_server": "host,port",
+    #     "sql_server": "localhost,1433", // the agent connects on its own host; empty = discover
+    #     "sql_auth": "sql",           // optional: sql (default) or integrated
+    #     "service_user": "DOMAIN\\user", // integrated only: account the agent service runs as
+    #     "service_pass": "service_pass",  // integrated only: asked for when missing
     #     "flex_host_ip": "flex_host_ip",
     #     "flex_user": "flex_user",
     #     "flex_pass": "flex_pass",
@@ -453,6 +535,9 @@ function ReadConfigFile {
                 ErrorMessage "Host '$($hostInfo.host_addr)' has invalid flex_host_ip '$($hostInfo.flex_host_ip)'. Must be a valid IP address."
                 return $null
             }
+            if ($hostInfo.install_agent -and -not (testSqlAuthSettings -HostInfo $hostInfo)) {
+                return $null
+            }
         }
     }
 
@@ -474,7 +559,11 @@ function ensureInstallerDefault {
         $url = $Config.installers.$InstallerName.url
         if (-not $url) { throw }
     } catch {
-        InfoMessage "$InstallerName installer URL missing. Using default: $DefaultUrl"
+        # installers.<name>.path takes precedence over the URL (EnsureLocalInstallers), so say nothing then
+        $path = if ($Config.installers -and $Config.installers.$InstallerName) { $Config.installers.$InstallerName.path } else { $null }
+        if (-not $path) {
+            InfoMessage "$InstallerName installer URL missing. Using default: $DefaultUrl"
+        }
         if (-not $Config.installers) { $Config | Add-Member -NotePropertyName "installers" -NotePropertyValue @{} -Force }
         if (-not $Config.installers.$InstallerName) { $Config.installers | Add-Member -NotePropertyName $InstallerName -NotePropertyValue @{} -Force }
         $Config.installers.$InstallerName | Add-Member -NotePropertyName "url" -NotePropertyValue $DefaultUrl -Force

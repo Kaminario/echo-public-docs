@@ -365,10 +365,85 @@ don't call `Invoke-Command -ComputerName` / `New-PSSession` directly.
 }
 ```
 
-**Database Authentication Modes:**
-- **SQL Authentication**: Username/password credentials (shown above)
-- **Integrated Authentication**: Uses Windows Authentication when sql_user/sql_pass not provided
-- **Mixed Mode**: Supports both authentication types based on configuration presence
+**Database Authentication Modes** (`sql_auth`, per host or in `common`):
+- **`sql`** (default): SQL login, `sql_user` / `sql_pass` (shown above). Missing
+  credentials are asked for, and the login is tested on each host before install.
+- **`integrated`**: Windows integrated security. The agent service runs as
+  `service_user` and connects with `Integrated Security=true`; no SQL login is used.
+
+```json
+{
+  "common": {
+    "sql_auth": "integrated",
+    "service_user": "QALAB\\silk",   // DOMAIN\user only; a UPN (user@domain) is refused
+    "service_pass": "password"        // optional: asked for once per account when missing
+  },                                  // gMSA: "service_user": "QALAB\\silk-gmsa$", no service_pass
+  "hosts": ["host1", { "host_addr": "host2", "sql_server": "host2,1500" }]
+}
+```
+
+Integrated security notes:
+- Prepare the account on every host first: member of the local Administrators group,
+  the "Log on as a service" right, and a SQL Server login (`CREATE LOGIN [DOMAIN\user]
+  FROM WINDOWS`) with the agent permissions. The orchestrator checks the group and the
+  logon right (below; `-GrantLogonRight` can grant the right), not the login. The
+  GA agent installer v1.1.23 checks only the password. Installers that declare
+  `integrated-security` in their version info also check the account form, the
+  logon right and the SQL connection. When a check fails they refuse with exit code 2
+  and, for a check before the service is replaced, leave the service unchanged. The orchestrator then fails the host and shows the
+  `error:` lines of the installer's `install.log`.
+- No SQL connection test runs before install, also not in `-DryRun`: over WinRM it
+  would test the WinRM account, not the service account. Without `sql_server` the first
+  endpoint found on the host is used (localhost first).
+- After install the orchestrator waits up to 30 s for the `Silk-Agent` service to run
+  (in both modes); a service that does not start fails the host.
+- A password with both `'` and `` ` `` cannot be passed to the agent installer.
+- **gMSA** (group managed service account): `service_user` ends in `$`
+  (`DOMAIN\name$`, the recommended form; the orchestrator refuses `name$@dns.domain`,
+  which also locks the Log On tab in services.msc), no `service_pass` (none is asked
+  for). Windows rotates the
+  password. Needs an agent installer that declares the `gmsa` feature in its version
+  info (`(Get-Item <installer>).VersionInfo.Comments` = `features: ..., gmsa`); with an
+  older installer the orchestrator stops before touching any host. Prepare on each
+  host: `Install-ADServiceAccount` / `Test-ADServiceAccount` = True, local
+  Administrators, "Log on as a service", SQL login `[DOMAIN\name$] FROM WINDOWS`.
+- Local administrator (domain user and gMSA): every run, `-DryRun` included, checks on
+  each host that `service_user` is in the local Administrators group, directly or
+  through a group (the agent brings disks online, mounts them, runs VSS and rewrites
+  its configuration in Program Files). A host where it is not, or where that cannot be
+  confirmed, fails loudly and is not installed. The orchestrator never adds it: run
+  `Add-LocalGroupMember -Group Administrators -Member 'DOMAIN\name'` on the host.
+  `-SkipAdminCheck` turns that failure into a warning and installs anyway, for a
+  customer whose account has the access by another setup; if it does not, the agent
+  fails later (at service start, or at its first disk or VSS task).
+- "Log on as a service" (domain user and gMSA): every run, `-DryRun` included, checks
+  on each host that `service_user`, or a group it is in, holds the right and is not in
+  "Deny log on as a service" (for a gMSA, `NT SERVICE\ALL SERVICES` counts too: Windows
+  adds it to a gMSA's service logon, and it holds the right by default; not for a
+  user). A host that fails is not installed, and the error says
+  what to change. Nothing is granted by default. With `-GrantLogonRight` the
+  orchestrator grants a missing right to `service_user` in local security policy, but
+  only where no Group Policy sets that right: a GPO replaces the local list at its next
+  refresh, so there the host fails, naming the GPO; the AD administrator adds the
+  account, or a group it is in, to "Log on as a service" in that GPO. A deny entry is
+  never removed. With `-DryRun` the grant is skipped and the hosts are not changed: the
+  run lists the hosts where a run without `-DryRun` would grant the right. A WinRM
+  session usually cannot read a domain account's groups (it has no credentials to pass
+  on to the domain); then only the account itself is checked, in Administrators and in
+  "Log on as a service" (a gMSA also through NT SERVICE\ALL SERVICES), and the error
+  says the groups could not be read. If the account has the access through a domain
+  group, use `-SkipAdminCheck` for the administrator check, or give it the right directly.
+  Installers that declare `logon-right-check` check the right again and refuse with
+  exit code 2; no installer grants it.
+- When the account's password changes, update the service (`silk-agent.exe install
+  -user=DOMAIN\user -password=<new>`); otherwise the agent fails at its next start.
+- Switching a host back to `sql`: with an agent installer that declares `local-system`
+  in its version info, the orchestrator passes `/LocalSystem` for every `sql` host, so
+  the service runs as Local System again. Older installers leave the service logon
+  alone: the agent keeps running as `service_user` and logs in to SQL with `sql_user`.
+  Then run `sc.exe config Silk-Agent obj= LocalSystem` on the host and restart the
+  service, or uninstall the agent before you install it. `-Upgrade` never changes the
+  service account.
 
 ### Selective Installation Usage Examples
 
@@ -444,7 +519,8 @@ don't call `Invoke-Command -ComputerName` / `New-PSSession` directly.
 #### Setting Up Development Environment
 
 ```powershell
-# 1. Generate configuration template
+# 1. Generate configuration template (asks: AD or local host login, VSS, install
+#    directory, and SQL login or integrated security for the agent: sets sql_auth)
 .\orchestrator.ps1 -CreateConfigTemplate
 
 # 2. Edit the generated config.json with your environment details
@@ -560,9 +636,12 @@ Get-Help .\orchestrator.ps1 -Full
 | `host_user` | String | Username (if credentials auth) | Conditional |
 | `host_pass` | String | Password (if credentials auth) | Conditional |
 | `winrm_transport` | String | `"auto"` (HTTPS 5986 first, HTTP 5985 fallback), `"https"` or `"http"` | No (default `auto`) |
-| `sql_user` | String | SQL Server username | Yes |
-| `sql_pass` | String | SQL Server password | Yes |
+| `sql_auth` | String | `"sql"` (SQL login) or `"integrated"` (Windows integrated security) | No (default `sql`) |
+| `sql_user` | String | SQL Server username | With `sql` (asked for when missing) |
+| `sql_pass` | String | SQL Server password | With `sql` (asked for when missing) |
 | `sql_server` | String | Database server instance in "host,port" format (bypasses endpoint discovery) | No |
+| `service_user` | String | Account the agent service runs as, `DOMAIN\user` | With `integrated` |
+| `service_pass` | String | Password of `service_user` | With `integrated`, not for a gMSA (asked for when missing) |
 | `flex_host_ip` | String | Flex management server IP | Yes |
 | `flex_user` | String | Flex username | Yes |
 | `flex_pass` | String | Flex password | Yes |
